@@ -14,6 +14,19 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ## [Unreleased]
 
+### Hozzáadva
+
+- **Manuális ventilátor-vezérlés a HUD jobb klikk menüjéből**: új *Auto* /
+  *Manual* kapcsoló és *Zona0*–*Zona3* gombok. A zóna-gombok csak Manual
+  módban aktívak, mindig pontosan egy van kijelölve (az aktuális fokozat);
+  kiválasztáskor a zóna azonnal kimegy a ventilátornak. Manual módban nincs
+  automatikus zónadöntés, nincs cooldown, és a dropout sem nullázza a zónát –
+  a watt/HR kijelzés viszont él tovább (kieső forrás értéke törlődik). A
+  COOLDOWN sor ilyenkor `MANUAL`-t mutat. Auto-ra visszaváltva a vezérlés
+  azonnal az aktuális adatokból dönt. Kilépéskor / Zwift bezárásakor a
+  leállítás változatlan (`LEVEL:0`, `ROLLER:0`). Beállítás nem kell hozzá, a
+  mód nem perzisztens (indításkor mindig Auto). Az ESP32 firmware változatlan.
+
 ### Javítva (negyedik átvilágítási kör)
 
 - **Leállításkor elmaradhatott a ventilátor kikapcsolása** (`app.py`): a

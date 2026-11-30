@@ -33,6 +33,7 @@ A program valós időben fogadja a teljesítmény (watt) és szívfrekvencia (bp
 - **Zwift auto-launch:** automatikusan elindítja a Zwift-et ha nem fut (ZwiftLauncher.exe + "Let's Go" gomb – pywinauto)
 - **HUD:** Star Trek LCARS stílusú lebegő ablak (PySide6 / Qt6) – valós idejű zóna, watt, HR kijelzés
 - **LCARS hangeffektek:** tricorder indítás/leállás, zónaváltás, szenzor események – hangerő és ki/be a jobb klikk menüből
+- **Manuális mód:** a HUD jobb klikk menüjében Auto/Manual váltás; Manual módban a Zona0–Zona3 gombokkal közvetlenül választható a ventilátor fokozata (nincs cooldown, a watt/HR kijelzés tovább működik, beállítás nem kell hozzá)
 - **Zwift exit figyelés:** ZwiftApp.exe kilépésekor automatikusan leáll (beállítható)
 - **Headless mód:** PySide6 nélkül is fut (pl. Raspberry Pi terminálban)
 

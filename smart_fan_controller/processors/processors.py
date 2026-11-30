@@ -296,6 +296,11 @@ async def zone_controller_task(
         # immediately write the pre-dropout zone back over it, leaving the
         # fan running on stale data. Only send_zone() stays outside.
         async with state.lock:
+            # Manual mode: the zone is chosen by hand in the HUD – no
+            # automatic decision and no cooldown. Leaving manual mode sets
+            # zone_event again, so the automatic control resumes at once.
+            if state.manual_mode:
+                continue
             power_zone = state.current_power_zone
             hr_zone = state.current_hr_zone
             current_zone = state.current_zone
@@ -349,6 +354,41 @@ async def zone_controller_task(
             user_logger.info(f"→ Zóna elküldve: LEVEL:{zone_to_send}")
 
 
+def _clear_stale_display(
+    state: ControllerState,
+    now: float,
+    power_dropout_timeout: float,
+    hr_dropout_timeout: float,
+    poweraverager: PowerAverager,
+    hraverager: HRAverager,
+) -> None:
+    """Manual-mode dropout handling: drop the stale averages, keep the zone.
+
+    Must be called with ``state.lock`` held.
+    """
+    changed = False
+    if state.current_avg_power is not None and (
+        state.last_power_time is None
+        or (now - state.last_power_time) >= power_dropout_timeout
+    ):
+        poweraverager.clear()
+        state.current_avg_power = None
+        state.current_power_zone = None
+        changed = True
+    if state.current_avg_hr is not None and (
+        state.last_hr_time is None
+        or (now - state.last_hr_time) >= hr_dropout_timeout
+    ):
+        hraverager.clear()
+        state.current_avg_hr = None
+        state.current_hr_zone = None
+        changed = True
+    if changed:
+        state.ui_snapshot.update(
+            state.current_zone, state.current_avg_power, state.current_avg_hr,
+        )
+
+
 async def dropout_checker_task(
     state: ControllerState,
     zonequeue: asyncio.Queue[int],
@@ -382,6 +422,15 @@ async def dropout_checker_task(
 
         # Fix #2: a single lock block for the whole check
         async with state.lock:
+            if state.manual_mode:
+                # Manual mode: the fan stays on the hand-picked zone, but a
+                # stale reading must not freeze on the HUD – clear only the
+                # displayed averages of a dropped source.
+                _clear_stale_display(
+                    state, now, power_dropout_timeout, hr_dropout_timeout,
+                    poweraverager, hraverager,
+                )
+                continue
             if state.current_zone is None or state.current_zone == 0:
                 continue
 

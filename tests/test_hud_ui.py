@@ -561,3 +561,55 @@ def test_hud_survives_a_missing_qtmultimedia(monkeypatch, caplog):
     mgr.set_volume(0.4)
     mgr.cleanup()
     assert any("QtMultimedia" in r.getMessage() for r in caplog.records)
+
+
+# ─────────────────────────── manuális mód menü ───────────────────────────
+
+def _mode_actions(win):
+    from PySide6.QtWidgets import QMenu
+    menu = QMenu(win)
+    win._add_fan_mode_actions(menu)
+    acts = {a.text(): a for a in menu.actions() if a.text()}
+    return menu, acts
+
+
+class TestManualModeMenu:
+    def test_auto_mode_disables_zone_buttons(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 2, 200.0, 140.0)
+        _, acts = _mode_actions(win)
+        assert acts["Auto"].isChecked() and not acts["Manual"].isChecked()
+        for z in range(4):
+            assert not acts[f"Zona{z}"].isEnabled()
+            assert not acts[f"Zona{z}"].isChecked()
+
+    def test_manual_mode_enables_exactly_one_zone(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 2, 200.0, 140.0)
+        _, acts = _mode_actions(win)
+        acts["Manual"].trigger()
+        assert ctrl.manual_mode
+        _, acts = _mode_actions(win)
+        assert acts["Manual"].isChecked()
+        assert [acts[f"Zona{z}"].isChecked() for z in range(4)] == [
+            False, False, True, False]
+        assert all(acts[f"Zona{z}"].isEnabled() for z in range(4))
+
+        acts["Zona3"].trigger()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        _, acts = _mode_actions(win)
+        assert [acts[f"Zona{z}"].isChecked() for z in range(4)] == [
+            False, False, False, True]
+
+        acts["Auto"].trigger()
+        assert not ctrl.manual_mode
+
+    def test_manual_mode_still_shows_power_hr(self, hud):
+        win, ctrl = hud
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(1)
+        _feed(ctrl, 1, 250.0, 150.0)
+        win._update()
+        assert win._lbl_power.text() == "250 W"
+        assert win._lbl_hr.text() == "150 BPM"
+        assert win._lbl_cool.text() == "MANUAL"

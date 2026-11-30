@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt, QTimer, QPoint, QSize, QRectF, QMetaObject
 from PySide6.QtGui import (
-    QFont, QFontDatabase, QMouseEvent, QPainter, QPainterPath, QPalette,
+    QAction, QActionGroup, QFont, QFontDatabase, QMouseEvent, QPainter,
+    QPainterPath, QPalette,
 )
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLayout,
@@ -107,7 +108,7 @@ class HUDWindow(QWidget):
         "_lbl_ant": "P:FAIL  HR:FAIL",
         "_lbl_zwift_udp": "P:FAIL  HR:FAIL",
         "_lbl_last_sent": "8888s AGO",
-        "_lbl_cool": "INACTIVE",
+        "_lbl_cool": "INACTIVE",  # also covers "MANUAL"
         "_alpha_value": "100%",
     }
 
@@ -781,6 +782,10 @@ class HUDWindow(QWidget):
         menu.setStyleSheet(menu_ss)
         menu.addAction("Bezárás", self.close)
 
+        # ─── FAN MODE: Auto / Manual + manual zone selection ───
+        menu.addSeparator()
+        self._add_fan_mode_actions(menu)
+
         menu.addSeparator()
         menu.addAction("Opacity: 50%", lambda: self._set_alpha_from_menu(50))
         menu.addAction("Opacity: 85%", lambda: self._set_alpha_from_menu(85))
@@ -803,6 +808,48 @@ class HUDWindow(QWidget):
             )
 
         menu.exec(self.mapToGlobal(pos))
+
+    def _add_fan_mode_actions(self, menu: QMenu) -> None:
+        """Auto/Manual radio pair and the Zona 0–3 radio group.
+
+        The zone buttons are enabled only in manual mode, and exactly one
+        of them is checked: the zone the fan is currently on.
+        """
+        running = self._ctrl.state is not None
+        manual = bool(getattr(self._ctrl, "manual_mode", False))
+
+        mode_group = QActionGroup(menu)
+        mode_group.setExclusive(True)
+        act_auto = QAction("Auto", menu, checkable=True)
+        act_manual = QAction("Manual", menu, checkable=True)
+        for act in (act_auto, act_manual):
+            act.setEnabled(running)
+            mode_group.addAction(act)
+            menu.addAction(act)
+        act_auto.setChecked(not manual)
+        act_manual.setChecked(manual)
+        act_auto.triggered.connect(lambda: self._set_fan_mode(False))
+        act_manual.triggered.connect(lambda: self._set_fan_mode(True))
+
+        current_zone = None
+        if running:
+            current_zone, _, _ = self._ctrl.state.ui_snapshot.read()
+        zone_group = QActionGroup(menu)
+        zone_group.setExclusive(True)
+        for z in range(4):
+            act = QAction(f"Zona{z}", menu, checkable=True)
+            act.setEnabled(running and manual)
+            act.setChecked(manual and current_zone == z)
+            act.triggered.connect(lambda _c=False, _z=z: self._set_manual_zone(_z))
+            zone_group.addAction(act)
+            menu.addAction(act)
+
+    def _set_fan_mode(self, manual: bool) -> None:
+        if manual != bool(getattr(self._ctrl, "manual_mode", False)):
+            self._ctrl.set_manual_mode(manual)
+
+    def _set_manual_zone(self, zone: int) -> None:
+        self._ctrl.set_manual_zone(zone)
 
     def _toggle_sound(self) -> None:
         """Toggle sound effects and persist to settings.json."""
@@ -1120,7 +1167,11 @@ class HUDWindow(QWidget):
 
             # Cooldown – the snapshot is reused by the tile update below
             cd_active = False
-            if cool is not None:
+            manual = bool(getattr(self._ctrl, "manual_mode", False))
+            if manual:
+                # Manual mode has no cooldown – the row shows the mode
+                self._update_label(self._lbl_cool, "MANUAL", self.LCARS_MAGENTA)
+            elif cool is not None:
                 cd_active, remaining = cool.snapshot()
                 if cd_active:
                     self._update_label(

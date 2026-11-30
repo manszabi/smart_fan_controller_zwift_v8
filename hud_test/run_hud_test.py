@@ -141,6 +141,27 @@ class FakeController:
     def is_process_running(name: str) -> bool:
         return False
 
+    # Manual mode (HUD context menu) – applied synchronously here
+    @property
+    def manual_mode(self) -> bool:
+        return self.state.manual_mode
+
+    def set_manual_mode(self, enabled: bool) -> bool:
+        if enabled and not self.state.manual_mode:
+            zone, power, hr = self.state.ui_snapshot.read()
+            self.state.current_zone = zone or 0
+            self.state.ui_snapshot.update(zone or 0, power, hr)
+        self.state.manual_mode = enabled
+        return True
+
+    def set_manual_zone(self, zone: int) -> bool:
+        if not self.state.manual_mode or zone not in (0, 1, 2, 3):
+            return False
+        _, power, hr = self.state.ui_snapshot.read()
+        self.state.current_zone = zone
+        self.state.ui_snapshot.update(zone, power, hr)
+        return True
+
 
 # ============================================================
 # SIMULATION + CONTROL PANEL
