@@ -1013,3 +1013,26 @@ class TestHudTestHarnessDropoutTiming:
         win._update()
         assert win._lbl_power.text() == "250 W"
         assert win._lbl_zwift_udp.text() == "P:OK  HR:OK"
+
+
+class TestHudTestHarnessFanHold:
+    def test_full_dropout_keeps_zone_then_releases(self, harness):
+        from smart_fan_controller.processors.processors import (
+            FAN_HOLD_ON_DROPOUT_S,
+        )
+        win, ctrl, panel = harness
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(250)
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        panel.chk_power_signal.setChecked(False)
+        panel.chk_hr_signal.setChecked(False)
+        _age_harness(panel, ctrl, 20.0)              # > 15 s dropout
+        panel._hold_since -= 20.0
+        panel._tick()
+        win._update()
+        assert ctrl.state.ui_snapshot.read() == (3, None, None)
+        assert win._lbl_zone.text() == theme.ZONE_NAMES[3]
+        panel._hold_since -= FAN_HOLD_ON_DROPOUT_S
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 0   # biztonsági leállás

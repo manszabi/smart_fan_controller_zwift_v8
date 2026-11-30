@@ -203,7 +203,7 @@ main()
 │   ├── PowerProcessor       – raw_power_queue → átlag → zóna → zone_event
 │   ├── HRProcessor          – raw_hr_queue → átlag → zóna → zone_event
 │   ├── ZoneController       – zone_event → cooldown → zone_queue
-│   └── DropoutChecker       – timeout → Z0
+│   └── DropoutChecker       – timeout → kijelzés „– – –”, ventilátor marad; 30 perc csend → Z0
 ├── ANTPlus-Thread* (daemon)
 │   ├── openant Node.start() – blokkoló ANT+ loop
 │   └── ANTPlus-Watchdog     – USB disconnect detektálás
@@ -286,4 +286,4 @@ pip install pytest
 pytest tests/
 ```
 
-A készlet 449 tesztet tartalmaz: tiszta domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE reconnect forgatókönyvek, valamint a teljes async adatsík (power minta → zóna parancs → dropout) és a Zwift protobuf dekóder.
+A készlet 479 tesztet tartalmaz: tiszta domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE reconnect forgatókönyvek, valamint a teljes async adatsík (power minta → zóna parancs → dropout) és a Zwift protobuf dekóder.

@@ -44,6 +44,7 @@ from smart_fan_controller.config.schemas import (
 )
 from smart_fan_controller.config.loader import _resolve_buffer_settings
 from smart_fan_controller.core.state import ControllerState
+from smart_fan_controller.processors.processors import FAN_HOLD_ON_DROPOUT_S
 from smart_fan_controller.core.zones import (
     apply_zone_mode, calculate_hr_zones, calculate_power_zones,
     zone_for_hr, zone_for_power,
@@ -193,6 +194,10 @@ class HudTestPanel(QWidget):
         # the value stays on the HUD until the source's dropout timeout,
         # exactly like in production (the sensor row turns FAIL then too)
         self._held: dict[str, tuple[float, float]] = {}
+        # Fan hold on a full dropout (production: FAN_HOLD_ON_DROPOUT_S):
+        # last decided zone and the time of the last decision
+        self._hold_zone: int | None = None
+        self._hold_since: float = 0.0
 
         self.setWindowTitle("HUD teszt vezérlő")
         self.setMinimumWidth(320)
@@ -439,6 +444,15 @@ class HudTestPanel(QWidget):
         power_zone = zone_for_power(power_val, p_zones) if power_val is not None else None
         hr_zone = zone_for_hr(int(hr_val), h_zones) if hr_val is not None else None
         zone = apply_zone_mode(power_zone, hr_zone, hz.zone_mode)
+        if zone is not None:
+            self._hold_zone, self._hold_since = zone, now
+        elif self._hold_zone is not None:
+            # Full dropout: the fan stays on its last level, then the
+            # safety stop (LEVEL:0) after FAN_HOLD_ON_DROPOUT_S (30 min)
+            if now - self._hold_since < FAN_HOLD_ON_DROPOUT_S:
+                zone = self._hold_zone
+            else:
+                zone = 0
         if ctrl.state.manual_mode:
             # Manual mode (HUD context menu): the hand-picked zone stays,
             # exactly like in the real zone controller

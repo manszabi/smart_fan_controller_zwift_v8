@@ -31,7 +31,7 @@ Két ablak nyílik: maga a HUD, és mellette a **HUD teszt vezérlő** panel.
 | AUTO szimuláció | Hullámzó power/pulzus, az összes zónát bejárja |
 | Power / Pulzus csúszka | Kézi értékadás (AUTO kikapcsolva) |
 | Power / Pulzus forrás | ANT+ / BLE / Zwift UDP – a BLE SEN., ANT+ SEN. és ZWIFT sorok és tile-ok ennek megfelelően élnek |
-| Power / Pulzus jel aktív | Kikapcsolva dropout: a forrás kiesési ideje után (alapból BLE/ANT+ 5 s, Zwift 15 s) a szám „– – –” lesz és a sor FAIL-t villog – egyszerre, mint élesben |
+| Power / Pulzus jel aktív | Kikapcsolva dropout: a forrás kiesési ideje után (alapból BLE/ANT+ 5 s, Zwift 15 s) a szám „– – –” lesz és a sor FAIL-t villog – egyszerre, mint élesben. A ventilátor zónája ilyenkor marad (legfeljebb 30 percig), mint élesben |
 | HIGHER WINS | Zóna mód váltás (be: higher_wins, ki: power_only) – HI WINS tile |
 | ZPO IMM / ZHR IMM | zero_power_immediate / zero_hr_immediate tile-ok |
 | BLE fan engedélyezve | Kikapcsolva: DISABLED sor |

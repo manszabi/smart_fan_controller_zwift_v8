@@ -396,6 +396,12 @@ def _clear_stale_display(
         )
 
 
+# Fan hold on a full data dropout (Auto mode): the fan stays on its last
+# level for this long after the last data, then stops (LEVEL:0) as a safety
+# net. Closing the program / exiting Zwift stops it earlier, as before.
+FAN_HOLD_ON_DROPOUT_S: float = 30 * 60
+
+
 async def dropout_checker_task(
     state: ControllerState,
     zonequeue: asyncio.Queue[int],
@@ -406,13 +412,21 @@ async def dropout_checker_task(
     hr_dropout_timeout: float,
     zone_mode: ZoneMode,
     cooldown_ctrl: CooldownController,
+    hold_timeout: float = FAN_HOLD_ON_DROPOUT_S,
 ) -> None:
-    """Detect data source dropouts, send Z0 and clear the buffers.
+    """Detect data source dropouts, clear the display, stop the fan late.
 
     The displayed averages of a dropped source are cleared in every mode
-    and at every zone (see _clear_stale_display). The fan is only touched
-    in Auto mode with a running fan; in Manual mode the hand-picked zone
-    is kept.
+    and at every zone (see _clear_stale_display).
+
+    The fan (Auto mode, running fan) is NOT stopped when the deciding data
+    drops out – it stays on its last level, and returning data takes over
+    the control again right away (the processors wake the zone controller).
+    Only when no deciding data arrived for ``hold_timeout`` seconds (30 min)
+    is LEVEL:0 sent as a safety net. "Deciding data" follows the zone mode:
+    power in power_only, HR in hr_only, either of them in higher_wins (with
+    one source left, that source keeps deciding, as before). In Manual mode
+    the hand-picked zone is kept unconditionally.
 
     Args:
         state: The shared controller state.
@@ -423,9 +437,12 @@ async def dropout_checker_task(
         power_dropout_timeout: Power source timeout in seconds.
         hr_dropout_timeout: HR source timeout in seconds.
         zone_mode: Active zone mode (received as a parameter, not recomputed).
-        cooldown_ctrl: CooldownController instance (reset on dropout).
+        cooldown_ctrl: CooldownController instance (reset on the final stop).
+        hold_timeout: Seconds of total silence after which the held fan
+            is stopped (default FAN_HOLD_ON_DROPOUT_S = 30 min).
     """
     logger.info("Dropout checker korrutin elindítva")
+    holding = False  # the "fan held" message is logged once per dropout
 
     while True:
         await asyncio.sleep(1)
@@ -442,9 +459,8 @@ async def dropout_checker_task(
                 poweraverager, hraverager,
             )
             # Manual mode: the fan stays on the hand-picked zone
-            if state.manual_mode:
-                continue
-            if state.current_zone is None or state.current_zone == 0:
+            if state.manual_mode or not state.current_zone:
+                holding = False
                 continue
 
             # Fix #3: last_power_time is Optional – None = no data received yet
@@ -477,33 +493,51 @@ async def dropout_checker_task(
                 elapsed = hr_elapsed
                 label = "HR"
             else:  # higher_wins
+                # Only a dropout of BOTH counts; with one source left that
+                # source keeps deciding. The silence is measured from the
+                # most recent data of either source.
                 stale = not power_fresh and not hr_fresh
-                if stale:
-                    elapsed = max(power_elapsed, hr_elapsed)
-                elif not power_fresh:
-                    elapsed = power_elapsed
-                elif not hr_fresh:
-                    elapsed = hr_elapsed
-                else:
-                    elapsed = 0.0
+                elapsed = min(power_elapsed, hr_elapsed)
                 label = "power+HR"
 
-            if stale:
-                user_logger.info(f"Adatforrás kiesett ({label}), {elapsed:.1f}s → LEVEL:0")
-                if not power_fresh:
-                    poweraverager.clear()
-                    state.current_avg_power = None
-                    state.current_power_zone = None
-                if not hr_fresh:
-                    hraverager.clear()
-                    state.current_avg_hr = None
-                    state.current_hr_zone = None
-                state.current_zone = 0
-                # Fix #28: reset the cooldown state on dropout
-                cooldown_ctrl.reset()
-                # Fix #40: update the UI snapshot – the HUD must see the dropout too
-                state.ui_snapshot.update(0, state.current_avg_power, state.current_avg_hr)
-                send_dropout = True
+            if not stale:
+                holding = False
+                continue
+
+            if elapsed < hold_timeout:
+                # Hold: the fan stays on its last level until data returns
+                if not holding:
+                    holding = True
+                    user_logger.info(
+                        f"Adatforrás kiesett ({label}) → a ventilátor marad "
+                        f"LEVEL:{state.current_zone} (adat visszatéréséig, "
+                        f"legfeljebb {hold_timeout / 60:.0f} percig)"
+                    )
+                continue
+
+            # Safety net: no deciding data for hold_timeout → stop the fan
+            holding = False
+            elapsed_txt = (
+                "nem érkezett adat" if math.isinf(elapsed)
+                else f"{elapsed / 60:.1f} perce nincs adat"
+            )
+            user_logger.info(
+                f"Adatforrás kiesett ({label}), {elapsed_txt} → LEVEL:0"
+            )
+            if not power_fresh:
+                poweraverager.clear()
+                state.current_avg_power = None
+                state.current_power_zone = None
+            if not hr_fresh:
+                hraverager.clear()
+                state.current_avg_hr = None
+                state.current_hr_zone = None
+            state.current_zone = 0
+            # Fix #28: reset the cooldown state on dropout
+            cooldown_ctrl.reset()
+            # Fix #40: update the UI snapshot – the HUD must see the dropout too
+            state.ui_snapshot.update(0, state.current_avg_power, state.current_avg_hr)
+            send_dropout = True
 
         if send_dropout:
             await send_zone(0, zonequeue)

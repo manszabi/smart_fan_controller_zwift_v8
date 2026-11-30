@@ -251,8 +251,10 @@ class TestManualModeEndToEnd:
                 assert await next_cmd(p) == 3
                 assert not p.state.manual_mode
 
-                # 7) Auto módban a dropout ismét LEVEL:0-t küld
-                assert await next_cmd(p, timeout=5) == 0
+                # 7) Auto módban a kiesés tartja a ventilátort (30 perc)
+                await asyncio.sleep(2.2)
+                assert p.zone_cmd.empty()
+                assert p.state.ui_snapshot.read() == (3, None, None)
 
         asyncio.run(scenario())
 
@@ -265,12 +267,13 @@ class TestStaleDisplayIsUniform:
     """
 
     @staticmethod
-    async def _run_checker(state, mode, *, keep_hr_fresh=False, secs=1.3):
+    async def _run_checker(state, mode, *, keep_hr_fresh=False, secs=1.3,
+                           **kw):
         queue: asyncio.Queue = asyncio.Queue(maxsize=1)
         task = asyncio.create_task(dropout_checker_task(
             state, queue, _pipeline_settings(),
             PowerAverager(1, 1, 4), HRAverager(1, 1, 4),
-            1.0, 1.0, mode, CooldownController(0)))
+            1.0, 1.0, mode, CooldownController(0), **kw))
         try:
             for _ in range(int(secs * 10)):
                 if keep_hr_fresh:
@@ -323,13 +326,13 @@ class TestStaleDisplayIsUniform:
 
         asyncio.run(scenario())
 
-    def test_auto_full_dropout_unchanged(self):
-        """A régi viselkedés változatlan: futó ventilátornál LEVEL:0."""
+    def test_auto_full_dropout_holds_fan(self):
+        """Futó ventilátornál teljes kiesés: a zóna marad, a kijelzés törlődik."""
         async def scenario():
             s = self._state(3)
             sent = await self._run_checker(s, ZoneMode.HIGHER_WINS)
-            assert sent == 0
-            assert s.ui_snapshot.read() == (0, None, None)
+            assert sent is None
+            assert s.ui_snapshot.read() == (3, None, None)
 
         asyncio.run(scenario())
 
@@ -373,5 +376,120 @@ class TestStaleDisplayIsUniform:
                 await p.raw_power.put(215.0)
                 assert await asyncio.wait_for(p.zone_cmd.get(), 3) == 3
                 assert p.state.ui_snapshot.read()[1] == 215
+
+        asyncio.run(scenario())
+
+
+class TestFanHoldOnDropout:
+    """Auto mód: kiesésnél a ventilátor marad, 30 perc csend után leáll."""
+
+    _state = staticmethod(TestStaleDisplayIsUniform._state)
+    _run_checker = staticmethod(TestStaleDisplayIsUniform._run_checker)
+
+    def test_production_hold_is_30_minutes(self):
+        import inspect
+
+        from smart_fan_controller.processors.processors import (
+            FAN_HOLD_ON_DROPOUT_S,
+        )
+        assert FAN_HOLD_ON_DROPOUT_S == 1800
+        sig = inspect.signature(dropout_checker_task)
+        assert sig.parameters["hold_timeout"].default == 1800
+
+    def test_power_only_holds(self):
+        async def scenario():
+            s = self._state(2)
+            assert await self._run_checker(s, ZoneMode.POWER_ONLY) is None
+            assert s.current_zone == 2
+
+        asyncio.run(scenario())
+
+    def test_hr_only_holds(self):
+        async def scenario():
+            s = self._state(2)
+            assert await self._run_checker(s, ZoneMode.HR_ONLY) is None
+            assert s.current_zone == 2
+
+        asyncio.run(scenario())
+
+    def test_stops_after_hold_measured_from_last_data(self):
+        """Az utolsó adat óta eltelt idő számít: 3 s csend + 2,5 s tartás → 5 s-nál stop."""
+        async def scenario():
+            s = self._state(2, p_age=3.0, h_age=3.0)
+            sent = await self._run_checker(
+                s, ZoneMode.POWER_ONLY, secs=1.2, hold_timeout=5.0)
+            assert sent is None and s.current_zone == 2   # ~4,2 s: még tart
+            sent = await self._run_checker(
+                s, ZoneMode.POWER_ONLY, secs=1.3, hold_timeout=5.0)
+            assert sent == 0 and s.current_zone == 0       # 5 s után stop
+            assert s.ui_snapshot.read() == (0, None, None)
+
+        asyncio.run(scenario())
+
+    def test_higher_wins_uses_most_recent_source(self):
+        """Mindkettő kiesett: a frissebb forrás óta számol (power 10 s, HR 3 s)."""
+        async def scenario():
+            s = self._state(2, p_age=10.0, h_age=3.0)
+            sent = await self._run_checker(
+                s, ZoneMode.HIGHER_WINS, hold_timeout=5.0)
+            assert sent is None and s.current_zone == 2
+            s = self._state(2, p_age=10.0, h_age=6.0)
+            sent = await self._run_checker(
+                s, ZoneMode.HIGHER_WINS, hold_timeout=5.0)
+            assert sent == 0
+
+        asyncio.run(scenario())
+
+    def test_no_data_ever_stops_immediately(self):
+        """Pl. Manual → Auto adat nélkül: nincs mire tartani → LEVEL:0."""
+        async def scenario():
+            s = ControllerState()
+            s.current_zone = 3
+            assert await self._run_checker(s, ZoneMode.POWER_ONLY) == 0
+
+        asyncio.run(scenario())
+
+    def test_hold_message_logged_once(self, caplog):
+        import logging
+
+        async def scenario():
+            s = self._state(2)
+            await self._run_checker(s, ZoneMode.POWER_ONLY, secs=3.2)
+
+        with caplog.at_level(logging.INFO, logger="user"):
+            asyncio.run(scenario())
+        held = [r for r in caplog.records if "ventilátor marad" in r.getMessage()]
+        assert len(held) == 1
+        assert "LEVEL:2" in held[0].getMessage()
+        assert "30 percig" in held[0].getMessage()
+
+    def test_higher_wins_one_source_returns_and_decides(self):
+        """Mindkettő kiesett, tartás 3-on; visszajön a pulzus (Z1) → az vezérel."""
+        async def scenario():
+            s = self._state(3, p_age=10.0, h_age=10.0)
+            settings = _pipeline_settings()
+            from smart_fan_controller.config.schemas import HeartRateZonesConfig
+            settings["heart_rate_zones"] = HeartRateZonesConfig(
+                enabled=True, zone_mode=ZoneMode.HIGHER_WINS)
+            q: asyncio.Queue = asyncio.Queue(maxsize=1)
+            ev = asyncio.Event()
+            cd = CooldownController(0)
+            tasks = [
+                asyncio.create_task(dropout_checker_task(
+                    s, q, settings, PowerAverager(1, 1, 4), HRAverager(1, 1, 4),
+                    1.0, 1.0, ZoneMode.HIGHER_WINS, cd)),
+                asyncio.create_task(zone_controller_task(s, q, cd, settings, ev)),
+            ]
+            try:
+                await asyncio.sleep(1.3)
+                assert q.empty() and s.current_zone == 3       # tartás
+                async with s.lock:
+                    s.current_hr_zone, s.current_avg_hr = 1, 120.0
+                    s.last_hr_time = time.monotonic()
+                ev.set()
+                assert await asyncio.wait_for(q.get(), 2) == 1
+                assert s.current_zone == 1
+            finally:
+                await _cancel(*tasks)
 
         asyncio.run(scenario())

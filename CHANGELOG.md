@@ -50,6 +50,18 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 - **hud_test**: jelvesztéskor a szám a kiesési időig kint marad, és a sorral
   együtt vált – mint élesben (eddig azonnal eltűnt).
 
+### Változott
+
+- **Adatkiesésnél a ventilátor nem áll le azonnal** (`processors.py`): Auto
+  módban a döntő adat kiesésekor (`*_dropout_timeout` után) a ventilátor az
+  utolsó fokozaton marad, a visszatérő adat azonnal átveszi a vezérlést. Csak
+  30 perc teljes csend után megy ki `LEVEL:0` (`FAN_HOLD_ON_DROPOUT_S`, fix
+  biztonsági háló). `higher_wins`: egy forrás kiesésekor a másik dönt (mint
+  eddig); mindkettő kiesésekor tartás, a 30 perc a frissebb forrás utolsó
+  adatától számít. A kijelzés változatlan („– – –” + FAIL). Program bezárása
+  és Zwift kilépés továbbra is azonnal leállítja a ventilátort. A `hud_test`
+  szimulátor is így viselkedik.
+
 ### Javítva (negyedik átvilágítási kör)
 
 - **Leállításkor elmaradhatott a ventilátor kikapcsolása** (`app.py`): a
