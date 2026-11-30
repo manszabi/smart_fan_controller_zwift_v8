@@ -27,6 +27,16 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
   leállítás változatlan (`LEVEL:0`, `ROLLER:0`). Beállítás nem kell hozzá, a
   mód nem perzisztens (indításkor mindig Auto). Az ESP32 firmware változatlan.
 
+### Javítva
+
+- **Beragadt watt/pulzus érték a HUD-on Auto módban** (`processors.py`): a
+  kiesett forrás kijelzett értéke eddig csak akkor törlődött, ha a dropout
+  checker a futó ventilátort leállította. 0-s zónánál (pl. megállás után
+  bezárt Zwift), illetve `higher_wins` módban egyetlen forrás kiesésekor a
+  régi szám a kijelzőn maradt. A törlés mostantól forrásonként, módtól és
+  zónától függetlenül történik (`_clear_stale_display`) – Auto és Manual
+  módban egységesen. A ventilátor vezérlése nem változik.
+
 ### Javítva (negyedik átvilágítási kör)
 
 - **Leállításkor elmaradhatott a ventilátor kikapcsolása** (`app.py`): a

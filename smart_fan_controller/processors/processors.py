@@ -364,9 +364,14 @@ def _clear_stale_display(
     poweraverager: PowerAverager,
     hraverager: HRAverager,
 ) -> None:
-    """Manual-mode dropout handling: drop the stale averages, keep the zone.
+    """Clear the displayed averages of every dropped source, keep the zone.
 
-    Must be called with ``state.lock`` held.
+    Runs on every dropout check in both Auto and Manual mode, per source:
+    a source silent for its dropout timeout loses its average (and its
+    zone) so the HUD shows "– – –" instead of a frozen last value. The fan
+    decision is unaffected: the zone controller only uses a fresh source's
+    zone, and the power/HR processors drop the averager contents after such
+    a gap anyway. Must be called with ``state.lock`` held.
     """
     changed = False
     if state.current_avg_power is not None and (
@@ -404,8 +409,10 @@ async def dropout_checker_task(
 ) -> None:
     """Detect data source dropouts, send Z0 and clear the buffers.
 
-    In manual mode the hand-picked zone is kept; only the displayed
-    averages of a dropped source are cleared (see _clear_stale_display).
+    The displayed averages of a dropped source are cleared in every mode
+    and at every zone (see _clear_stale_display). The fan is only touched
+    in Auto mode with a running fan; in Manual mode the hand-picked zone
+    is kept.
 
     Args:
         state: The shared controller state.
@@ -427,14 +434,15 @@ async def dropout_checker_task(
 
         # Fix #2: a single lock block for the whole check
         async with state.lock:
+            # Display: a stale reading must not freeze on the HUD – in
+            # either mode, at any zone (also at zone 0 and on a partial
+            # higher_wins dropout, where the fan logic below stays idle)
+            _clear_stale_display(
+                state, now, power_dropout_timeout, hr_dropout_timeout,
+                poweraverager, hraverager,
+            )
+            # Manual mode: the fan stays on the hand-picked zone
             if state.manual_mode:
-                # Manual mode: the fan stays on the hand-picked zone, but a
-                # stale reading must not freeze on the HUD – clear only the
-                # displayed averages of a dropped source.
-                _clear_stale_display(
-                    state, now, power_dropout_timeout, hr_dropout_timeout,
-                    poweraverager, hraverager,
-                )
                 continue
             if state.current_zone is None or state.current_zone == 0:
                 continue

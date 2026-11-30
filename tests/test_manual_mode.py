@@ -255,3 +255,123 @@ class TestManualModeEndToEnd:
                 assert await next_cmd(p, timeout=5) == 0
 
         asyncio.run(scenario())
+
+
+class TestStaleDisplayIsUniform:
+    """A kiesett forrás értéke módtól és zónától függetlenül törlődik.
+
+    Korábban Auto módban két esetben a régi érték a HUD-on maradt: 0-s
+    zónánál, és higher_wins módban, ha csak az egyik forrás esett ki.
+    """
+
+    @staticmethod
+    async def _run_checker(state, mode, *, keep_hr_fresh=False, secs=1.3):
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        task = asyncio.create_task(dropout_checker_task(
+            state, queue, _pipeline_settings(),
+            PowerAverager(1, 1, 4), HRAverager(1, 1, 4),
+            1.0, 1.0, mode, CooldownController(0)))
+        try:
+            for _ in range(int(secs * 10)):
+                if keep_hr_fresh:
+                    state.last_hr_time = time.monotonic()
+                await asyncio.sleep(0.1)
+        finally:
+            await _cancel(task)
+        return None if queue.empty() else queue.get_nowait()
+
+    @staticmethod
+    def _state(zone, *, manual=False, p_age=10.0, h_age=10.0):
+        s = ControllerState()
+        s.manual_mode = manual
+        s.current_zone = zone
+        now = time.monotonic()
+        s.current_avg_power, s.current_power_zone = 180.0, 2
+        s.current_avg_hr, s.current_hr_zone = 140.0, 2
+        s.last_power_time, s.last_hr_time = now - p_age, now - h_age
+        s.ui_snapshot.update(zone, 180.0, 140.0)
+        return s
+
+    def test_auto_zone0_clears_display_without_command(self):
+        async def scenario():
+            s = self._state(0)
+            sent = await self._run_checker(s, ZoneMode.HIGHER_WINS)
+            assert sent is None                     # a ventilátor érintetlen
+            assert s.ui_snapshot.read() == (0, None, None)
+
+        asyncio.run(scenario())
+
+    def test_auto_no_decision_yet_clears_display(self):
+        async def scenario():
+            s = self._state(None)
+            sent = await self._run_checker(s, ZoneMode.POWER_ONLY)
+            assert sent is None
+            assert s.ui_snapshot.read() == (None, None, None)
+
+        asyncio.run(scenario())
+
+    def test_auto_partial_higher_wins_dropout_clears_only_that_source(self):
+        async def scenario():
+            s = self._state(2, h_age=0.0)
+            sent = await self._run_checker(
+                s, ZoneMode.HIGHER_WINS, keep_hr_fresh=True)
+            assert sent is None                     # a zóna nem változik
+            assert s.current_zone == 2
+            assert s.ui_snapshot.read() == (2, None, 140.0)
+            assert s.current_power_zone is None
+            assert s.current_hr_zone == 2
+
+        asyncio.run(scenario())
+
+    def test_auto_full_dropout_unchanged(self):
+        """A régi viselkedés változatlan: futó ventilátornál LEVEL:0."""
+        async def scenario():
+            s = self._state(3)
+            sent = await self._run_checker(s, ZoneMode.HIGHER_WINS)
+            assert sent == 0
+            assert s.ui_snapshot.read() == (0, None, None)
+
+        asyncio.run(scenario())
+
+    def test_manual_and_auto_give_same_display(self):
+        async def scenario():
+            results = []
+            for manual in (False, True):
+                s = self._state(2, manual=manual, h_age=0.0)
+                await self._run_checker(
+                    s, ZoneMode.HIGHER_WINS, keep_hr_fresh=True)
+                results.append(s.ui_snapshot.read())
+            assert results[0] == results[1] == (2, None, 140.0)
+
+        asyncio.run(scenario())
+
+    def test_fresh_sources_are_never_cleared(self):
+        async def scenario():
+            s = self._state(0, p_age=0.0, h_age=0.0)
+            await self._run_checker(s, ZoneMode.HIGHER_WINS, secs=0.5)
+            assert s.ui_snapshot.read() == (0, 180.0, 140.0)
+
+        asyncio.run(scenario())
+
+    def test_pipeline_stop_pedaling_then_data_stops(self):
+        """Valódi lánc: 0 W → zóna 0, majd elhal az adat → „– – –”."""
+        from tests.test_pipeline import _Pipeline
+
+        async def scenario():
+            async with _Pipeline(_pipeline_settings()) as p:
+                await p.raw_power.put(215.0)
+                assert await asyncio.wait_for(p.zone_cmd.get(), 3) == 3
+                for _ in range(6):
+                    await p.raw_power.put(0.0)
+                    await asyncio.sleep(0.02)
+                assert await asyncio.wait_for(p.zone_cmd.get(), 3) == 0
+                assert p.state.ui_snapshot.read() == (0, 0, None)
+                await asyncio.sleep(2.2)            # nincs több adat
+                assert p.zone_cmd.empty()           # nem megy ki új parancs
+                assert p.state.ui_snapshot.read() == (0, None, None)
+                # Visszatérő adat → újra látszik és vezérel
+                await p.raw_power.put(215.0)
+                assert await asyncio.wait_for(p.zone_cmd.get(), 3) == 3
+                assert p.state.ui_snapshot.read()[1] == 215
+
+        asyncio.run(scenario())
