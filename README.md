@@ -40,9 +40,17 @@ A program valós időben fogadja a teljesítmény (watt) és szívfrekvencia (bp
 
 ### Követelmények
 
-- Python 3.11+
+- Python 3.11+ (ajánlott: **Python 3.15**; Windows 11-en a Python Install Managerrel: `winget install 9NQ7512CXL7T`, majd `py install 3.15`)
 - ANT+ USB dongle (pl. Garmin ANT+ Stick) – ha ANT+ forrást használsz
 - Bluetooth adapter – ha BLE forrást/kimenetet használsz
+
+### Windows 11 – gyors telepítés
+
+1. `setup_windows.bat` – kiválasztja a Pythont (a `py` launcherrel a 3.15-öt
+   részesíti előnyben), létrehozza a `.venv`-et, telepíti/frissíti a
+   függőségeket és a PyInstallert, és létrehozza a `settings.json`-t.
+2. `run.bat` – indítás forrásból.
+3. `build_exe.bat` – önálló exe build (`dist\SmartFanController\`).
 
 ### Függőségek
 

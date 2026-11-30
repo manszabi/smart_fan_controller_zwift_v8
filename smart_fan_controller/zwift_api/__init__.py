@@ -13,7 +13,7 @@ Submodules:
 """
 from __future__ import annotations
 
-from .api import RateLimitError, ZwiftAPIClient, ZwiftAuth
+from .api import AuthExpiredError, RateLimitError, ZwiftAPIClient, ZwiftAuth
 from .decoder import ProtobufDecoder, _parse_protobuf_player_state
 from .runtime import (
     BROADCAST_HOST,
@@ -30,6 +30,7 @@ __all__ = [
     "ZwiftAuth",
     "ZwiftAPIClient",
     "RateLimitError",
+    "AuthExpiredError",
     "ZwiftDataStore",
     "UDPBroadcaster",
     "run_polling_loop",

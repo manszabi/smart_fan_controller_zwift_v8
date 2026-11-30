@@ -1,10 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec file for Smart Fan Controller
-# Build: pyinstaller smart_fan_controller.spec
+# Build: pyinstaller smart_fan_controller.spec   (vagy: build_exe.bat)
+#
+# PyInstaller 6.x: a bytecode-titkosítás (block_cipher / cipher=) és a
+# win_no_prefer_redirects / win_private_assemblies argumentumok megszűntek,
+# ezért nincsenek már a specben.
+#
+# UPX szándékosan KIKAPCSOLVA: a UPX-szel tömörített Qt6/Python DLL-ek
+# Windows 11 alatt gyakran váltanak ki Defender/SmartScreen téves riasztást,
+# és egyes Qt pluginokat (pl. QtMultimedia FFmpeg) el is ronthat. A méret-
+# nyereség elhanyagolható a kockázathoz képest.
 
-import os
+from PyInstaller.utils.hooks import collect_submodules
 
-block_cipher = None
+# bleak a platform-backendet futásidőben, dinamikusan importálja – a WinRT
+# backend minden almodulját (client, scanner, adapter, util, …) explicit
+# be kell gyűjteni, különben a frozen exe-ben "No module named
+# bleak.backends.winrt…" hibával áll le a BLE. Nem Windows build esetén a
+# lista üres marad (a winrt csomagok ott nem importálhatók).
+_bleak_winrt = collect_submodules('bleak.backends.winrt')
 
 # --- Main controller exe (v8 – PySide6 HUD) ---
 main_a = Analysis(
@@ -42,35 +56,17 @@ main_a = Analysis(
         'PySide6.QtGui',
         'PySide6.QtMultimedia',
         'bleak',
-        'bleak.backends.winrt',
-        'bleak.backends.winrt.scanner',
-        'bleak.backends.winrt.client',
+        *_bleak_winrt,
         'openant',
         'openant.easy.node',
         'openant.devices',
         'openant.devices.power_meter',
         'openant.devices.heart_rate',
         'requests',
-        'asyncio',
-        'json',
-        'logging',
-        'collections',
-        'dataclasses',
-        'enum',
-        'abc',
-        'math',
-        'signal',
-        'threading',
-        'queue',
-        'copy',
-        'atexit',
-        'subprocess',
-        'wave',
-        'struct',
-        'io',
-        'tempfile',
-        'urllib.request',
+        # (A standard library modulokat a PyInstaller a statikus importokból
+        # magától követi – a korábbi asyncio/json/… felsorolás felesleges volt.)
         'ctypes',
+        'winreg',
         'pywinauto',
         'pywinauto.application',
     ],
@@ -78,12 +74,9 @@ main_a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
-main_pyz = PYZ(main_a.pure, main_a.zipped_data, cipher=block_cipher)
+main_pyz = PYZ(main_a.pure)
 main_exe = EXE(
     main_pyz,
     main_a.scripts,
@@ -93,7 +86,7 @@ main_exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=True,
     icon=None,
 )
@@ -138,12 +131,9 @@ zwift_a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
-zwift_pyz = PYZ(zwift_a.pure, zwift_a.zipped_data, cipher=block_cipher)
+zwift_pyz = PYZ(zwift_a.pure)
 zwift_exe = EXE(
     zwift_pyz,
     zwift_a.scripts,
@@ -153,7 +143,7 @@ zwift_exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=True,
     icon=None,
 )
@@ -169,7 +159,7 @@ coll = COLLECT(
     zwift_a.zipfiles,
     zwift_a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='SmartFanController',
 )

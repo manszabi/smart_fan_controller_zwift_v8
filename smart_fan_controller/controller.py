@@ -866,8 +866,9 @@ class FanController:
 
         Note: task.cancel() only sends a request to the event loop; the
         actual cancellation happens on the next iteration of the asyncio
-        loop. The asyncio_thread.join(timeout=3.0) call in main() gives
-        enough time for a clean shutdown.
+        loop. run() then performs the bounded fan-stop sequence in its
+        ``finally`` block; main() waits for it (app.CONTROLLER_DRAIN_TIMEOUT
+        inside the loop, SHUTDOWN_JOIN_TIMEOUT for the thread).
         """
         self._running = False
         # Break the blocking waits running in to_thread (Zwift launch watch)
@@ -894,12 +895,17 @@ class FanController:
             if self._antplus_thread.is_alive():
                 logger.warning("ANT+ szál nem állt le 5s alatt!")
 
-        # Fix #17: close the Zwift UDP transport
+        # Fix #17: close the Zwift UDP transport. Transports are not
+        # thread-safe either (stop() runs on the Qt main thread), so the
+        # close is scheduled onto the loop the transport belongs to.
         if self._zwift_udp is not None:
             t = getattr(self._zwift_udp, "_transport", None)
             if t is not None:
                 try:
-                    t.close()
+                    if loop is not None and loop.is_running():
+                        loop.call_soon_threadsafe(t.close)
+                    else:
+                        t.close()
                 except Exception as exc:
                     logger.debug(f"Zwift UDP transport bezárási hiba: {exc}")
 

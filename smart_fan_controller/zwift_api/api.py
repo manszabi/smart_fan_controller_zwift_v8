@@ -26,6 +26,16 @@ class RateLimitError(Exception):
     """Raised when the Zwift API returns HTTP 429."""
 
 
+class AuthExpiredError(Exception):
+    """Raised when the Zwift API rejects the access token (HTTP 401).
+
+    The token can be revoked or invalidated before its advertised expiry
+    (e.g. a login from another device, a server-side session reset). The
+    polling loop answers it with a forced token refresh instead of
+    retrying with the same dead token until the expiry time passes.
+    """
+
+
 class ZwiftAuth:
     """Authenticates with Zwift and manages access/refresh tokens in memory."""
 
@@ -60,6 +70,10 @@ class ZwiftAuth:
         """Refresh the access token proactively if it is close to expiry."""
         if time.time() >= self._expires_at - TOKEN_REFRESH_BUFFER:
             self._refresh()
+
+    def invalidate(self) -> None:
+        """Mark the access token expired: the next ensure_valid_token() refreshes."""
+        self._expires_at = 0.0
 
     @property
     def access_token(self) -> str:
@@ -143,6 +157,8 @@ class ZwiftAPIClient:
             return None  # relay endpoint does not support the requested format
         if resp.status_code == 429:
             raise RateLimitError("Rate limited (429)")
+        if resp.status_code == 401:
+            raise AuthExpiredError("Access token rejected (401)")
         resp.raise_for_status()
 
         if log.isEnabledFor(logging.DEBUG):
@@ -156,8 +172,10 @@ class ZwiftAPIClient:
     def get_active_world(self, rider_id: int) -> int | None:
         """Try to determine the world the rider is currently in (1=Watopia etc.).
 
-        Queries the activities endpoint; returns the worldId of the most recent
-        in-progress activity, or *None* if the rider is not online.
+        Queries the activities endpoint and returns the worldId of the most
+        recent activity (which is not necessarily still in progress – a
+        stale world is caught by get_player_state() answering 404, after
+        which the caller re-discovers), or *None* if there is none.
         Falls back to the profile endpoint when the activities response is not
         valid JSON (e.g. protobuf) or contains no worldId.
         """
@@ -170,6 +188,8 @@ class ZwiftAPIClient:
             return None
         if resp.status_code == 429:
             raise RateLimitError("Rate limited (429)")
+        if resp.status_code == 401:
+            raise AuthExpiredError("Access token rejected (401)")
         resp.raise_for_status()
 
         content_type = resp.headers.get("Content-Type", "")

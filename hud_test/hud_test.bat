@@ -6,14 +6,13 @@ title HUD Teszt
 cd /d "%~dp0.."
 
 :: Check venv exists
-if not exist ".venv\Scripts\activate.bat" (
+if not exist ".venv\Scripts\python.exe" (
     echo [HIBA] Virtualis kornyezet nem talalhato!
     echo        Futtasd eloszor: setup_windows.bat
     pause
     exit /b 1
 )
 
-:: Activate venv and run
-call .venv\Scripts\activate.bat
-python hud_test\run_hud_test.py %*
-if %errorlevel% neq 0 pause
+:: A venv Pythonjat kozvetlenul hivjuk - nem kell activate.bat
+".venv\Scripts\python.exe" hud_test\run_hud_test.py %*
+if errorlevel 1 pause

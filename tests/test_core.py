@@ -1655,7 +1655,9 @@ class TestLoggingToggle:
         """
         for name in ("user", "zwift_fan_controller_new"):
             lg = _logging.getLogger(name)
-            lg.handlers.clear()
+            for h in lg.handlers[:]:
+                lg.removeHandler(h)
+                h.close()  # a fájlhandler különben nyitva marad (ResourceWarning)
             lg.propagate = True
             lg.setLevel(_logging.NOTSET)
         _logmod._logging_enabled = True
@@ -1976,7 +1978,7 @@ class TestZwiftApiPollingLogging:
 
     def _silence(self):
         """A zwift logger némítása a tesztek között."""
-        _zaplog.log.handlers.clear()
+        _zaplog._close_and_clear_handlers()
         _zaplog.log.addHandler(_logging.NullHandler())
 
     def test_setup_logging_enabled_creates_file(self):

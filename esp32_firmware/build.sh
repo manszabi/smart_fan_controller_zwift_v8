@@ -1,9 +1,9 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
 # FanController_OTA_debug fordítása Seeed XIAO ESP32-C3 vagy ESP32-C6 boardra.
-# A toolchaint a .claude/hooks/session-start.sh telepíti (Claude Code on the web).
-# Helyi gépen futtatás előtt győződj meg róla, hogy az arduino-cli + esp32 core +
-# OneButton + a custom partíció elérhető (lásd a hookot).
+# Előfeltétel: arduino-cli + esp32 core (CORE_VERSION) + OneButton, lásd a
+# README „Fordítás (build)" fejezetét. (Az eredeti firmware-repó SessionStart
+# hookja ebbe a másolatba nem került át.)
 #
 # Cél kiválasztása a TARGET környezeti változóval (alapértelmezett: c3):
 #   TARGET=c3 ./build.sh        # XIAO ESP32-C3 (alapértelmezett)

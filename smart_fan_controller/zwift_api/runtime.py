@@ -14,13 +14,14 @@ import requests
 
 from smart_fan_controller.procwatch import process_running
 
-from .api import RateLimitError, ZwiftAPIClient, ZwiftAuth
+from .api import AuthExpiredError, RateLimitError, ZwiftAPIClient, ZwiftAuth
 
 log = logging.getLogger("zwift_api_polling")
 
 BROADCAST_HOST = "127.0.0.1"
 BROADCAST_PORT = 7878
-DEFAULT_POLL_INTERVAL = 5.0  # seconds
+# Same as the zwift_api.poll_interval schema default (ZwiftApiConfig)
+DEFAULT_POLL_INTERVAL = 3.0  # seconds
 
 # Back-off for rate-limit (429) responses
 RATE_LIMIT_BACKOFF = 5.0  # seconds
@@ -224,6 +225,18 @@ def run_polling_loop(
                 f"Rate limited, backing off {RATE_LIMIT_BACKOFF}s"
             )
             stop_event.wait(RATE_LIMIT_BACKOFF)
+            continue
+
+        except AuthExpiredError:
+            consecutive_errors += 1
+            log.warning(
+                "⚠️  A Zwift elutasította a tokent (401), frissítés / "
+                "Access token rejected (401), refreshing …"
+            )
+            auth.invalidate()
+            # Short pause only: the next iteration refreshes the token (or
+            # logs in again). The backoff still grows if that keeps failing.
+            stop_event.wait(_backoff_seconds(consecutive_errors))
             continue
 
         except requests.exceptions.ConnectionError as exc:
