@@ -36,6 +36,19 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
   régi szám a kijelzőn maradt. A törlés mostantól forrásonként, módtól és
   zónától függetlenül történik (`_clear_stale_display`) – Auto és Manual
   módban egységesen. A ventilátor vezérlése nem változik.
+- **A HUD szenzorsor és a kijelzett érték eltérő időben jelezte a kiesést**
+  (`ui/window.py`): a sor fix 10 s után váltott FAIL-ra, a W/BPM viszont a
+  forrás `*_dropout_timeout` ideje után törlődött (alapból BLE/ANT+ 5 s,
+  Zwift 15 s) – BLE/ANT+-nál „– – –” mellett OK, Zwiftnél FAIL mellett még
+  régi szám látszott. A sor mostantól ugyanazt a forrásonkénti timeoutot
+  használja, így a kettő együtt vált. Mellékhatás: a FAIL és az ANT+ kiesés
+  hangja BLE/ANT+-nál 5 s után, a Zwift „no signal” hangja 15 s után szól.
+- **Örökös „HR:FAIL” kikapcsolt pulzusnál** (`ui/window.py`): ha
+  `heart_rate_zones.enabled` hamis, a vezérlő nem indít pulzus-vételt, a
+  HUD sor mégis várta a pulzust (az alapértelmezett `hr_source: zwiftudp`
+  mellett a ZWIFT sor folyamatosan villogott). Mostantól `HR:--`.
+- **hud_test**: jelvesztéskor a szám a kiesési időig kint marad, és a sorral
+  együtt vált – mint élesben (eddig azonnal eltűnt).
 
 ### Javítva (negyedik átvilágítási kör)
 

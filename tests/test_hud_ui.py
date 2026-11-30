@@ -722,6 +722,14 @@ def harness(app):
     app.processEvents()
 
 
+def _age_harness(panel, ctrl, secs):
+    """A szimulátor utolsó jel-időpontjait secs-szel a múltba tolja."""
+    panel._held = {k: (v, t - secs) for k, (v, t) in panel._held.items()}
+    for h in (ctrl._zwift_udp, ctrl._antplus_handler, ctrl._ble_sensor_handler):
+        h.power_lastdata -= secs if h.power_lastdata else 0
+        h.hr_lastdata -= secs if h.hr_lastdata else 0
+
+
 def _menu_acts(win):
     return {a.text(): a for a in win._build_menu().actions() if a.text()}
 
@@ -797,6 +805,11 @@ class TestHudTestHarnessManualMode:
         panel.chk_hr_signal.setChecked(False)
         panel._tick()
         win._update()
+        assert ctrl.state.ui_snapshot.read()[0] == 2
+        assert win._lbl_power.text() == "250 W"      # még a kiesési időn belül
+        _age_harness(panel, ctrl, 20.0)               # > Zwift 15 s
+        panel._tick()
+        win._update()
         assert ctrl.state.ui_snapshot.read() == (2, None, None)
         assert win._lbl_power.text() == "– – –"
         assert win._lbl_hr.text() == "– – –"
@@ -822,3 +835,181 @@ class TestHudTestHarnessManualMode:
         ctrl.set_manual_zone(1)
         panel._tick()
         assert ctrl.ble_fan.last_sent_time > before
+
+
+# ─────────── szenzorsor FAIL = forrásonkénti dropout timeout ───────────
+
+def _row(win, src):
+    return {
+        DataSource.BLE: win._lbl_ble_sens,
+        DataSource.ANTPLUS: win._lbl_ant,
+        DataSource.ZWIFTUDP: win._lbl_zwift_udp,
+    }[src]
+
+
+def _handler(ctrl, src):
+    return {
+        DataSource.BLE: ctrl._ble_sensor_handler,
+        DataSource.ANTPLUS: ctrl._antplus_handler,
+        DataSource.ZWIFTUDP: ctrl._zwift_udp,
+    }[src]
+
+
+class TestSensorRowUsesDropoutTimeout:
+    @pytest.mark.parametrize("src, default_timeout", [
+        (DataSource.BLE, 5.0),
+        (DataSource.ANTPLUS, 5.0),
+        (DataSource.ZWIFTUDP, 15.0),
+    ])
+    def test_default_boundary_per_source(self, hud, src, default_timeout):
+        win, ctrl = hud
+        ds = ctrl.settings["datasource"]
+        ds.power_source = ds.hr_source = src
+        h = _handler(ctrl, src)
+        for age, expected in ((default_timeout - 0.5, "P:OK  HR:OK"),
+                              (default_timeout + 0.5, "P:FAIL  HR:FAIL")):
+            now = time.monotonic()
+            h.power_lastdata = h.hr_lastdata = now - age
+            win._update()
+            assert _row(win, src).text() == expected, (src, age)
+
+    def test_follows_settings_value(self, hud):
+        """A settings.json-ban átírt timeout érvényes (pl. Zwift 7 s)."""
+        win, ctrl = hud
+        ds = ctrl.settings["datasource"]
+        ds.zwiftUDP_dropout_timeout = 7
+        now = time.monotonic()
+        ctrl._zwift_udp.power_lastdata = now - 6.5
+        ctrl._zwift_udp.hr_lastdata = now - 7.5
+        win._update()
+        assert win._lbl_zwift_udp.text() == "P:OK  HR:FAIL"
+
+    def test_mixed_sources_use_their_own_timeout(self, hud):
+        """Power ANT+ (5 s), pulzus Zwift (15 s) – 8 s-os csendnél."""
+        win, ctrl = hud
+        ds = ctrl.settings["datasource"]
+        ds.power_source = DataSource.ANTPLUS
+        ds.hr_source = DataSource.ZWIFTUDP
+        now = time.monotonic()
+        ctrl._antplus_handler.power_lastdata = now - 8
+        ctrl._zwift_udp.hr_lastdata = now - 8
+        win._update()
+        assert win._lbl_ant.text() == "P:FAIL  HR:--"
+        assert win._lbl_zwift_udp.text() == "P:--  HR:OK"
+
+    def test_hr_disabled_shows_not_selected_instead_of_fail(self, hud):
+        """heart_rate_zones.enabled=false → nincs HR vétel → HR:-- (nem FAIL)."""
+        win, ctrl = hud
+        ctrl.settings["heart_rate_zones"].enabled = False
+        now = time.monotonic()
+        ctrl._zwift_udp.power_lastdata = now
+        ctrl._zwift_udp.hr_lastdata = 0.0
+        win._update()
+        assert win._lbl_zwift_udp.text() == "P:OK  HR:--"
+        assert win._lbl_zwift_udp._hud_color == theme.LCARS_CYAN
+
+    @pytest.mark.parametrize("src", [
+        DataSource.BLE, DataSource.ANTPLUS, DataSource.ZWIFTUDP])
+    def test_value_and_fail_switch_together(self, hud, src):
+        """Valódi dropout checkerrel: a „– – –” és a FAIL egy ütemben vált.
+
+        A checker másodpercenként fut, ezért a határ előtt 1,5 s-mal még
+        mindkettő él, utána 0,5 s-mal mindkettő elhalt.
+        """
+        import asyncio
+
+        from smart_fan_controller.config.loader import _resolve_buffer_settings
+        from smart_fan_controller.core import (
+            CooldownController,
+            HRAverager,
+            PowerAverager,
+        )
+        from smart_fan_controller.processors import dropout_checker_task
+
+        win, ctrl = hud
+        s = ctrl.settings
+        s["datasource"].power_source = s["datasource"].hr_source = src
+        s["heart_rate_zones"].zone_mode = ZoneMode.HIGHER_WINS
+        p_to = _resolve_buffer_settings(s, "power")["dropout_timeout"]
+        h_to = _resolve_buffer_settings(s, "hr")["dropout_timeout"]
+        h = _handler(ctrl, src)
+
+        def run_checker():
+            async def go():
+                t = asyncio.create_task(dropout_checker_task(
+                    ctrl.state, asyncio.Queue(maxsize=1), s,
+                    PowerAverager(1, 1, 4), HRAverager(1, 1, 4),
+                    p_to, h_to, ZoneMode.HIGHER_WINS, CooldownController(0)))
+                await asyncio.sleep(1.1)
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            asyncio.run(go())
+
+        for age, alive in ((p_to - 1.5 - 1.1, True), (p_to + 0.5, False)):
+            st = ctrl.state
+            now = time.monotonic()
+            st.current_zone = 0
+            st.current_avg_power, st.current_avg_hr = 200.0, 150.0
+            st.last_power_time = st.last_hr_time = now - age
+            h.power_lastdata = h.hr_lastdata = now - age
+            st.ui_snapshot.update(0, 200.0, 150.0)
+            run_checker()
+            win._update()
+            row = _row(win, src).text()
+            if alive:
+                assert row == "P:OK  HR:OK"
+                assert win._lbl_power.text() == "200 W"
+            else:
+                assert row == "P:FAIL  HR:FAIL"
+                assert win._lbl_power.text() == "– – –"
+                assert win._lbl_hr.text() == "– – –"
+
+
+class TestHudTestHarnessDropoutTiming:
+    """A szimulátorban is egyszerre vált a szám és a FAIL, mint élesben."""
+
+    @pytest.mark.parametrize("src, timeout", [
+        (DataSource.ANTPLUS, 5.0), (DataSource.ZWIFTUDP, 15.0)])
+    def test_value_and_row_switch_together(self, harness, src, timeout):
+        win, ctrl, panel = harness
+        idx = next(i for i in range(panel.cmb_power_src.count())
+                   if panel.cmb_power_src.itemData(i) == src)
+        panel.cmb_power_src.setCurrentIndex(idx)
+        panel.cmb_hr_src.setCurrentIndex(idx)
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(250)
+        panel._tick()
+        panel.chk_power_signal.setChecked(False)
+        panel.chk_hr_signal.setChecked(False)
+        row = _row(win, src)
+
+        _age_harness(panel, ctrl, timeout - 0.5)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "250 W"
+        assert row.text() == "P:OK  HR:OK"
+
+        _age_harness(panel, ctrl, 1.0)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "– – –"
+        assert row.text() == "P:FAIL  HR:FAIL"
+
+    def test_signal_back_shows_value_immediately(self, harness):
+        win, ctrl, panel = harness
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(250)
+        panel._tick()
+        panel.chk_power_signal.setChecked(False)
+        _age_harness(panel, ctrl, 30.0)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "– – –"
+        panel.chk_power_signal.setChecked(True)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "250 W"
+        assert win._lbl_zwift_udp.text() == "P:OK  HR:OK"

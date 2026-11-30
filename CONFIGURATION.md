@@ -241,6 +241,13 @@ Tartományok forrásonként: `buffer_seconds` 1–60, `minimum_samples` 1–600,
 `buffer_rate_hz` 1–60, `dropout_timeout` 1–300 (azonosak a globális
 fallback mezőkével).
 
+**A `*_dropout_timeout` a HUD-ot is vezérli.** Ennyi csend után a forrás
+kijelzett watt/pulzus értéke „– – –” lesz, és ugyanekkor a forrás
+szenzorsora (BLE SEN. / ANT+ SEN. / ZWIFT) FAIL-t villog – a kettő együtt
+vált (a kiesés-figyelő másodperces ütemezése miatt legfeljebb ~1 s
+eltéréssel). Auto módban, futó ventilátornál ugyanez az idő állítja a
+ventilátort 0-ra.
+
 **Az átlagolási ablak időalapú.** A `buffer_seconds` valós másodperceket
 jelent: egy minta akkor esik ki, ha ennél régebbi – függetlenül attól,
 milyen sűrűn érkezik az adat. A `buffer_rate_hz` csak a puffer

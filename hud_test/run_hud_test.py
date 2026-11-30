@@ -42,6 +42,7 @@ from smart_fan_controller.config.schemas import (
     DataSource, ZoneMode, DatasourceConfig, GlobalSettingsConfig,
     HeartRateZonesConfig, HudConfig, PowerZonesConfig,
 )
+from smart_fan_controller.config.loader import _resolve_buffer_settings
 from smart_fan_controller.core.state import ControllerState
 from smart_fan_controller.core.zones import (
     apply_zone_mode, calculate_hr_zones, calculate_power_zones,
@@ -188,6 +189,10 @@ class HudTestPanel(QWidget):
         self._fan = ctrl.ble_fan or FakeBleFan()
         self._t0 = time.monotonic()
         self._prev_zone: int | None = None
+        # Last live value + its time per metric: after the signal is cut
+        # the value stays on the HUD until the source's dropout timeout,
+        # exactly like in production (the sensor row turns FAIL then too)
+        self._held: dict[str, tuple[float, float]] = {}
 
         self.setWindowTitle("HUD teszt vezérlő")
         self.setMinimumWidth(320)
@@ -324,6 +329,22 @@ class HudTestPanel(QWidget):
         else:
             self._ctrl.cooldown_ctrl.stop()
 
+    def _live_or_held(self, role: str, value: float, ok: bool,
+                      now: float) -> float | None:
+        """Live value, or the last one until the dropout timeout expires."""
+        if ok:
+            self._held[role] = (value, now)
+            return value
+        held = self._held.get(role)
+        if held is None:
+            return None
+        timeout = _resolve_buffer_settings(
+            self._ctrl.settings, role)["dropout_timeout"]
+        if now - held[1] >= timeout:
+            del self._held[role]
+            return None
+        return held[0]
+
     # ────────── Simulation step ──────────
 
     def _tick(self) -> None:
@@ -385,6 +406,8 @@ class HudTestPanel(QWidget):
 
         power_ok = self.chk_power_signal.isChecked()
         hr_ok = self.chk_hr_signal.isChecked()
+        power_val = self._live_or_held("power", power, power_ok, now)
+        hr_val = self._live_or_held("hr", hr, hr_ok, now)
 
         # 4) "Live data" handler timestamps for the selected source
         if power_ok:
@@ -413,8 +436,8 @@ class HudTestPanel(QWidget):
         h_zones = calculate_hr_zones(
             hz.max_hr, hz.resting_hr, hz.z1_max_percent, hz.z2_max_percent
         )
-        power_zone = zone_for_power(power, p_zones) if power_ok else None
-        hr_zone = zone_for_hr(int(hr), h_zones) if hr_ok else None
+        power_zone = zone_for_power(power_val, p_zones) if power_val is not None else None
+        hr_zone = zone_for_hr(int(hr_val), h_zones) if hr_val is not None else None
         zone = apply_zone_mode(power_zone, hr_zone, hz.zone_mode)
         if ctrl.state.manual_mode:
             # Manual mode (HUD context menu): the hand-picked zone stays,
@@ -424,8 +447,8 @@ class HudTestPanel(QWidget):
         # 6) Snapshot update – the HUD reads from here
         ctrl.state.ui_snapshot.update(
             zone,
-            power if power_ok else None,
-            hr if hr_ok else None,
+            power_val,
+            hr_val,
         )
 
         # 7) "Send a command" to the fan on zone change (LAST TX / sound)
