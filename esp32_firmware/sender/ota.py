@@ -52,7 +52,7 @@ async def scan_devices():
 async def start_ota(ble_address: str, file_name: str):
     device = await BleakScanner.find_device_by_address(ble_address, timeout=20.0)
     disconnected_event = asyncio.Event()
-    # Az OTA-eredmeny (0x0F) jelzese - a regi `while not ota_done: sleep()`
+    # [FIX-21] Az OTA-eredmeny (0x0F) jelzese - a regi `while not ota_done: sleep()`
     # ciklus orokre lefagyott, ha az eszkoz kozben bontott (reset, aramszunet,
     # hatotav), mert eredmeny-csomag soha nem jott.
     result_event = asyncio.Event()

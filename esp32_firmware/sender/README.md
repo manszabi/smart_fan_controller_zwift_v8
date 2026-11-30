@@ -26,6 +26,14 @@ a partot kéri újra `0xF1`-gyel, amit a meglévő `handle_rx` → `send_part(nx
 automatikusan kiszolgál. Hibás vonalon `MAX_PART_RETRY` (firmware: 5) felett az
 eszköz abortál (`0x0F "ERR: CRC fail part N"`), amit a küldő kiír és kilép.
 
+## Bontás OTA közben (`[FIX-21]`)
+
+Ha az eszköz a feltöltés közben **eredmény (`0x0F`) nélkül bont** (reset,
+áramszünet, hatótávon kívül kerülés), a küldő eddig a `while not ota_done`
+ciklusban **örökké várt**. Mostantól az eredményre *vagy* a bontásra vár
+(amelyik előbb jön), és bontáskor `OTA FAILED — az eszköz eredmény nélkül
+bontott` üzenettel kilép.
+
 ## ⚠️ Nincs visszafelé kompatibilitás
 
 A v7.9.0 firmware az **5 byte-os** (CRC nélküli) `0xFC`-t **eldobja**. Tehát:
