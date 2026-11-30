@@ -14,6 +14,9 @@ The control panel can adjust:
   - BLE fan enable and connection state (DISABLED/OFFLINE/ONLINE)
   - ZPO IMM / ZHR IMM tiles, cooldown simulation
 
+Auto/Manual mode and the Zona0–Zona3 buttons live in the HUD's own
+right-click menu, exactly as in production; the panel only shows the mode.
+
 Run from the project root (or anywhere):
     python hud_test/run_hud_test.py
 """
@@ -143,17 +146,22 @@ class FakeController:
     def is_process_running(name: str) -> bool:
         return False
 
-    # Manual mode (HUD context menu) – applied synchronously here
+    # Manual mode (HUD context menu) – applied synchronously here, with
+    # the same rules as FanController: entering keeps the current zone,
+    # every mode/zone change resets the cooldown (manual has none)
     @property
     def manual_mode(self) -> bool:
         return self.state.manual_mode
 
     def set_manual_mode(self, enabled: bool) -> bool:
-        if enabled and not self.state.manual_mode:
+        if enabled == self.state.manual_mode:
+            return True
+        if enabled:
             zone, power, hr = self.state.ui_snapshot.read()
             self.state.current_zone = zone or 0
             self.state.ui_snapshot.update(zone or 0, power, hr)
         self.state.manual_mode = enabled
+        self.cooldown_ctrl.stop()
         return True
 
     def set_manual_zone(self, zone: int) -> bool:
@@ -162,6 +170,7 @@ class FakeController:
         _, power, hr = self.state.ui_snapshot.read()
         self.state.current_zone = zone
         self.state.ui_snapshot.update(zone, power, hr)
+        self.cooldown_ctrl.stop()
         return True
 
 
@@ -251,6 +260,16 @@ class HudTestPanel(QWidget):
         f_misc.addRow(self.chk_cooldown)
         root.addWidget(g_misc)
 
+        # ── Fan mode (read-only – switched from the HUD right-click menu) ──
+        g_mode = QGroupBox("Ventilátor mód")
+        f_mode = QFormLayout(g_mode)
+        self.lbl_mode = QLabel("AUTO")
+        f_mode.addRow("Mód:", self.lbl_mode)
+        mode_hint = QLabel("Váltás: HUD jobb klikk → Auto / Manual, Zona0–Zona3")
+        mode_hint.setStyleSheet("color: #667788; font-size: 9pt;")
+        f_mode.addRow(mode_hint)
+        root.addWidget(g_mode)
+
         hint = QLabel(
             "A HUD az éles smart_fan_controller.ui.window.HUDWindow –\n"
             "minden HUD módosítás automatikusan itt is megjelenik."
@@ -325,6 +344,19 @@ class HudTestPanel(QWidget):
         pz: PowerZonesConfig = ctrl.settings["power_zones"]  # type: ignore[assignment]
         pz.zero_power_immediate = self.chk_zero_pwr.isChecked()
         hz.zero_hr_immediate = self.chk_zero_hr.isChecked()
+
+        # 1b) Fan mode – manual has no cooldown: the checkbox follows the
+        #     reset done by set_manual_mode/zone and is locked meanwhile
+        manual = ctrl.state.manual_mode
+        if manual:
+            if self.chk_cooldown.isChecked():
+                self.chk_cooldown.blockSignals(True)
+                self.chk_cooldown.setChecked(False)
+                self.chk_cooldown.blockSignals(False)
+            self.lbl_mode.setText(f"MANUAL – Zona{ctrl.state.current_zone}")
+        else:
+            self.lbl_mode.setText("AUTO")
+        self.chk_cooldown.setEnabled(not manual)
 
         # 2) BLE fan state
         if self.chk_fan_enabled.isChecked():

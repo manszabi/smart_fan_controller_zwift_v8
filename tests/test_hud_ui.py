@@ -703,3 +703,122 @@ class TestManualModeMenu:
         ctrl.set_manual_mode(True)
         manual = self._text_brightness(win._build_menu(), "Zona0")
         assert auto < manual * 0.8, (auto, manual)
+
+
+# ─────────────────────── hud_test szimulátor + manuális mód ───────────────────────
+
+@pytest.fixture()
+def harness(app):
+    from hud_test.run_hud_test import HudTestPanel
+    ctrl = FakeController()
+    panel = HudTestPanel(ctrl)
+    panel._timer.stop()
+    win = HUDWindow(ctrl, app)
+    win._timer.stop()
+    yield win, ctrl, panel
+    win.sound.cleanup()
+    win.deleteLater()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def _menu_acts(win):
+    return {a.text(): a for a in win._build_menu().actions() if a.text()}
+
+
+class TestHudTestHarnessManualMode:
+    def _manual_slider_mode(self, panel, watts):
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(watts)
+        panel._tick()
+
+    def test_auto_simulation_drives_zone(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        win._update()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        assert panel.lbl_mode.text() == "AUTO"
+        assert panel.chk_cooldown.isEnabled()
+
+    def test_manual_zone_survives_simulation_ticks(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        _menu_acts(win)["Manual"].trigger()
+        _menu_acts(win)["Zona1"].trigger()
+        for watts in (300, 50, 400):
+            panel.sld_power.setValue(watts)
+            panel._tick()
+            win._update()
+            z, p, _ = ctrl.state.ui_snapshot.read()
+            assert z == 1 and p == watts      # zóna marad, kijelzés frissül
+            assert win._lbl_power.text() == f"{watts} W"
+        assert panel.lbl_mode.text() == "MANUAL – Zona1"
+        assert win._lbl_cool.text() == "MANUAL"
+        acts = _menu_acts(win)
+        assert [acts[f"Zona{k}"].isChecked() for k in range(4)] == [
+            False, True, False, False]
+
+    def test_manual_auto_wave_does_not_override(self, harness):
+        _win, ctrl, panel = harness
+        panel._tick()
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(2)
+        panel._t0 -= 37.0                     # a hullám máshol jár
+        for _ in range(5):
+            panel._t0 -= 5.0
+            panel._tick()
+            assert ctrl.state.ui_snapshot.read()[0] == 2
+
+    def test_manual_stops_cooldown_and_locks_checkbox(self, harness):
+        win, ctrl, panel = harness
+        panel.chk_cooldown.setChecked(True)   # 120 s cooldown indul
+        panel._tick()
+        win._update()
+        assert ctrl.cooldown_ctrl.snapshot()[0]
+        _menu_acts(win)["Manual"].trigger()
+        panel._tick()
+        win._update()
+        assert not ctrl.cooldown_ctrl.snapshot()[0]
+        assert not panel.chk_cooldown.isChecked()
+        assert not panel.chk_cooldown.isEnabled()
+        assert win._lbl_cool.text() == "MANUAL"
+        _menu_acts(win)["Auto"].trigger()
+        panel._tick()
+        win._update()
+        assert panel.chk_cooldown.isEnabled()
+        assert win._lbl_cool.text() == "INACTIVE"   # nem éled újra
+
+    def test_manual_signal_loss_keeps_zone(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(2)
+        panel.chk_power_signal.setChecked(False)
+        panel.chk_hr_signal.setChecked(False)
+        panel._tick()
+        win._update()
+        assert ctrl.state.ui_snapshot.read() == (2, None, None)
+        assert win._lbl_power.text() == "– – –"
+        assert win._lbl_hr.text() == "– – –"
+
+    def test_back_to_auto_resumes_simulation(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(0)
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 0
+        _menu_acts(win)["Auto"].trigger()
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        assert panel.lbl_mode.text() == "AUTO"
+
+    def test_manual_zone_change_counts_as_fan_tx(self, harness):
+        _win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        ctrl.set_manual_mode(True)
+        before = ctrl.ble_fan.last_sent_time
+        time.sleep(0.01)
+        ctrl.set_manual_zone(1)
+        panel._tick()
+        assert ctrl.ble_fan.last_sent_time > before
