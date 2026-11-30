@@ -437,7 +437,8 @@ async def dropout_checker_task(
         power_dropout_timeout: Power source timeout in seconds.
         hr_dropout_timeout: HR source timeout in seconds.
         zone_mode: Active zone mode (received as a parameter, not recomputed).
-        cooldown_ctrl: CooldownController instance (reset on the final stop).
+        cooldown_ctrl: CooldownController instance (reset when the hold
+            starts and on the final stop).
         hold_timeout: Seconds of total silence after which the held fan
             is stopped (default FAN_HOLD_ON_DROPOUT_S = 30 min).
     """
@@ -508,6 +509,12 @@ async def dropout_checker_task(
                 # Hold: the fan stays on its last level until data returns
                 if not holding:
                     holding = True
+                    # A cooldown running into the dropout would expire
+                    # unprocessed (no data → no zone decision) and stick
+                    # on the HUD as an active "0s". The hold freezes the
+                    # running level; returning data decides afresh (a
+                    # lower zone then starts a new cooldown).
+                    cooldown_ctrl.reset()
                     user_logger.info(
                         f"Adatforrás kiesett ({label}) → a ventilátor marad "
                         f"LEVEL:{state.current_zone} (adat visszatéréséig, "

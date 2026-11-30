@@ -413,15 +413,19 @@ class TestFanHoldOnDropout:
         asyncio.run(scenario())
 
     def test_stops_after_hold_measured_from_last_data(self):
-        """Az utolsó adat óta eltelt idő számít: 3 s csend + 2,5 s tartás → 5 s-nál stop."""
+        """Az utolsó adat óta eltelt idő számít (10 s-os tartás).
+
+        Bő ráhagyások (≥3 s), hogy lassú gépen se legyen időzítés-függő.
+        """
         async def scenario():
-            s = self._state(2, p_age=3.0, h_age=3.0)
+            s = self._state(2, p_age=3.0, h_age=3.0)          # ~4,3 s < 10
             sent = await self._run_checker(
-                s, ZoneMode.POWER_ONLY, secs=1.2, hold_timeout=5.0)
-            assert sent is None and s.current_zone == 2   # ~4,2 s: még tart
+                s, ZoneMode.POWER_ONLY, secs=1.3, hold_timeout=10.0)
+            assert sent is None and s.current_zone == 2
+            s = self._state(2, p_age=12.0, h_age=12.0)        # > 10
             sent = await self._run_checker(
-                s, ZoneMode.POWER_ONLY, secs=1.3, hold_timeout=5.0)
-            assert sent == 0 and s.current_zone == 0       # 5 s után stop
+                s, ZoneMode.POWER_ONLY, secs=1.3, hold_timeout=10.0)
+            assert sent == 0 and s.current_zone == 0
             assert s.ui_snapshot.read() == (0, None, None)
 
         asyncio.run(scenario())
@@ -429,13 +433,13 @@ class TestFanHoldOnDropout:
     def test_higher_wins_uses_most_recent_source(self):
         """Mindkettő kiesett: a frissebb forrás óta számol (power 10 s, HR 3 s)."""
         async def scenario():
-            s = self._state(2, p_age=10.0, h_age=3.0)
+            s = self._state(2, p_age=30.0, h_age=3.0)          # HR frissebb
             sent = await self._run_checker(
-                s, ZoneMode.HIGHER_WINS, hold_timeout=5.0)
+                s, ZoneMode.HIGHER_WINS, hold_timeout=10.0)
             assert sent is None and s.current_zone == 2
-            s = self._state(2, p_age=10.0, h_age=6.0)
+            s = self._state(2, p_age=30.0, h_age=13.0)
             sent = await self._run_checker(
-                s, ZoneMode.HIGHER_WINS, hold_timeout=5.0)
+                s, ZoneMode.HIGHER_WINS, hold_timeout=10.0)
             assert sent == 0
 
         asyncio.run(scenario())
@@ -489,6 +493,57 @@ class TestFanHoldOnDropout:
                 ev.set()
                 assert await asyncio.wait_for(q.get(), 2) == 1
                 assert s.current_zone == 1
+            finally:
+                await _cancel(*tasks)
+
+        asyncio.run(scenario())
+
+
+class TestCooldownDuringHold:
+    def test_running_cooldown_is_cleared_when_hold_starts(self):
+        """Kiesés futó cooldown közben: a HUD ne ragadjon „0s”-on, a zóna marad."""
+        async def scenario():
+            s = TestStaleDisplayIsUniform._state(3)
+            cd = CooldownController(2)
+            cd.process(3, 2, False)                     # 3 → 2 cooldown fut
+            assert cd.snapshot()[0]
+            q: asyncio.Queue = asyncio.Queue(maxsize=1)
+            t = asyncio.create_task(dropout_checker_task(
+                s, q, _pipeline_settings(), PowerAverager(1, 1, 4),
+                HRAverager(1, 1, 4), 1.0, 1.0, ZoneMode.POWER_ONLY, cd))
+            try:
+                await asyncio.sleep(1.3)
+            finally:
+                await _cancel(t)
+            assert q.empty() and s.current_zone == 3
+            assert cd.snapshot() == (False, 0.0)
+
+        asyncio.run(scenario())
+
+    def test_returning_lower_zone_starts_fresh_cooldown(self):
+        """Visszatérő alacsonyabb zóna a tartott fokozatról új cooldownt indít."""
+        async def scenario():
+            s = TestStaleDisplayIsUniform._state(3)
+            cd = CooldownController(60)
+            q: asyncio.Queue = asyncio.Queue(maxsize=1)
+            ev = asyncio.Event()
+            settings = _pipeline_settings()
+            tasks = [
+                asyncio.create_task(dropout_checker_task(
+                    s, q, settings, PowerAverager(1, 1, 4), HRAverager(1, 1, 4),
+                    1.0, 1.0, ZoneMode.POWER_ONLY, cd)),
+                asyncio.create_task(zone_controller_task(s, q, cd, settings, ev)),
+            ]
+            try:
+                await asyncio.sleep(1.3)                # tartás 3-on
+                async with s.lock:
+                    s.current_power_zone, s.current_avg_power = 2, 150.0
+                    s.last_power_time = time.monotonic()
+                ev.set()
+                await asyncio.sleep(0.2)
+                assert q.empty() and s.current_zone == 3
+                active, remaining = cd.snapshot()
+                assert active and remaining > 50
             finally:
                 await _cancel(*tasks)
 

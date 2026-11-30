@@ -1,7 +1,7 @@
 """Async adatsík tesztek – processzorok, Zwift UDP fogadó, protobuf dekóder.
 
 A teljes láncot valódi komponensekkel hajtja végig (hardver és hálózati
-függőség nélkül): power minta → zóna parancs → dropout → LEVEL:0.
+függőség nélkül): power minta → zóna parancs → dropout (tartás) → LEVEL:0.
 Az aszinkron forgatókönyveket ``asyncio.run()`` hajtja (a projekt nem
 használ pytest-asyncio-t – konzisztensen a TestBleFanReconnect mintájával).
 """

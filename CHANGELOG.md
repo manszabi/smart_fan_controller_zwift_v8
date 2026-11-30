@@ -60,7 +60,12 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
   eddig); mindkettő kiesésekor tartás, a 30 perc a frissebb forrás utolsó
   adatától számít. A kijelzés változatlan („– – –” + FAIL). Program bezárása
   és Zwift kilépés továbbra is azonnal leállítja a ventilátort. A `hud_test`
-  szimulátor is így viselkedik.
+  szimulátor is így viselkedik. A tartás kezdetén a futó cooldown törlődik
+  (különben lejárva, feldolgozatlanul „0s”-on ragadt volna a HUD-on); a
+  visszatérő alacsonyabb zóna a tartott fokozatról új cooldownt indít.
+- **Dokumentáció**: `manual.odt` (jobb klikk menü: Auto/Manual, Zona0–3;
+  COOLDOWN sor `MANUAL`) és `mukodes.odt` (kiesés-figyelés: tartás, 30 perc)
+  az új viselkedéshez igazítva.
 
 ### Javítva (negyedik átvilágítási kör)
 
