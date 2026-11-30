@@ -194,3 +194,64 @@ class TestProcessorsInManualMode:
                 await _cancel(task)
 
         asyncio.run(scenario())
+
+
+class TestManualModeEndToEnd:
+    """Valódi power processor + zóna vezérlő + dropout checker láncon."""
+
+    def test_full_cycle_auto_manual_auto(self):
+        from tests.test_pipeline import _Pipeline
+
+        async def next_cmd(p, timeout=3.0):
+            return await asyncio.wait_for(p.zone_cmd.get(), timeout=timeout)
+
+        async def feed(p, watts, n=6):
+            for _ in range(n):
+                await p.raw_power.put(watts)
+                await asyncio.sleep(0.02)
+
+        async def scenario():
+            async with _Pipeline(_pipeline_settings()) as p:
+                ctrl = _controller(p.state)
+                ctrl._cooldown_ctrl = p.cooldown
+                ctrl._zone_cmd_queue = p.zone_cmd
+                ctrl._zone_event = p.zone_event
+                ctrl._loop = asyncio.get_running_loop()
+
+                # 1) Auto: 215 W → LEVEL:3
+                await feed(p, 215.0, 1)
+                assert await next_cmd(p) == 3
+
+                # 2) Manual BE – az aktuális zóna (3) marad kijelölve
+                assert ctrl.set_manual_mode(True)
+                assert await next_cmd(p) == 3
+                assert p.state.manual_mode
+
+                # 3) Kézi Zona1 – azonnal kimegy, cooldown nélkül
+                assert ctrl.set_manual_zone(1)
+                assert await next_cmd(p) == 1
+
+                # 4) Magas watt manuális módban: nincs automatikus váltás,
+                #    de a kijelzés frissül
+                await feed(p, 300.0)
+                await asyncio.sleep(0.2)
+                assert p.zone_cmd.empty()
+                z, pw, _ = p.state.ui_snapshot.read()
+                assert z == 1 and pw == 300
+
+                # 5) Adatkiesés manuális módban: zóna marad, kijelzés törlődik
+                await asyncio.sleep(2.2)
+                assert p.zone_cmd.empty()
+                assert p.state.ui_snapshot.read() == (1, None, None)
+
+                # 6) Friss adat, majd vissza Auto-ra → azonnal az adat dönt
+                await feed(p, 215.0, 1)
+                await asyncio.sleep(0.1)
+                assert ctrl.set_manual_mode(False)
+                assert await next_cmd(p) == 3
+                assert not p.state.manual_mode
+
+                # 7) Auto módban a dropout ismét LEVEL:0-t küld
+                assert await next_cmd(p, timeout=5) == 0
+
+        asyncio.run(scenario())

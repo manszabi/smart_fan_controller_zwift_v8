@@ -772,11 +772,22 @@ class HUDWindow(QWidget):
     # ────────── CONTEXT MENU ──────────
 
     def _show_menu(self, pos: "QPoint") -> None:
+        self._build_menu().exec(self.mapToGlobal(pos))
+
+    def _build_menu(self) -> QMenu:
+        """Build the context menu (separate from exec() so it is testable)."""
         menu_ss = (
             f"QMenu {{ background-color: #001828; color: {self.LCARS_CYAN}; "
             f"font-family: '{self._font_family}'; font-size: 10pt; }}"
             f"QMenu::item:selected {{ background-color: {self.LCARS_BLUE}; "
             f"color: white; }}"
+            # Disabled items (Zona0–3 in Auto mode) must look inactive –
+            # the fixed QMenu color would otherwise paint them like the
+            # enabled ones
+            f"QMenu::item:disabled {{ color: {self.TEXT_DIM}; "
+            f"background-color: transparent; }}"
+            f"QMenu::separator {{ height: 1px; background: {self.LCARS_CYAN_DIM}; "
+            f"margin: 3px 6px; }}"
         )
         menu = QMenu(self)
         menu.setStyleSheet(menu_ss)
@@ -806,8 +817,7 @@ class HUDWindow(QWidget):
             vol_menu.addAction(
                 f"{pct}%{marker}", lambda _v=v: self._set_sound_volume(_v)
             )
-
-        menu.exec(self.mapToGlobal(pos))
+        return menu
 
     def _add_fan_mode_actions(self, menu: QMenu) -> None:
         """Auto/Manual radio pair and the Zona 0–3 radio group.

@@ -245,6 +245,8 @@ async def zone_controller_task(
 ) -> None:
     """Zone controller – combines the power and HR zones, applies the cooldown.
 
+    Idle while ``state.manual_mode`` is set (the HUD drives the zone).
+
     Waits for the zone_event signal (set by the power and HR processors),
     then based on the freshest state:
     1. Determines the final zone (apply_zone_mode / higher_wins)
@@ -401,6 +403,9 @@ async def dropout_checker_task(
     cooldown_ctrl: CooldownController,
 ) -> None:
     """Detect data source dropouts, send Z0 and clear the buffers.
+
+    In manual mode the hand-picked zone is kept; only the displayed
+    averages of a dropped source are cleared (see _clear_stale_display).
 
     Args:
         state: The shared controller state.

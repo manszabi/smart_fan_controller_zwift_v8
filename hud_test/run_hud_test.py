@@ -110,7 +110,9 @@ class FakeController:
 
     Contains only the members the HUD actually reads: settings,
     settings_file, state, ble_fan, cooldown_ctrl, plus the
-    _ble_sensor_handler / _antplus_handler / _zwift_udp handlers.
+    _ble_sensor_handler / _antplus_handler / _zwift_udp handlers, and the
+    manual mode API of the context menu (manual_mode, set_manual_mode,
+    set_manual_zone).
     """
 
     def __init__(self) -> None:
@@ -382,6 +384,10 @@ class HudTestPanel(QWidget):
         power_zone = zone_for_power(power, p_zones) if power_ok else None
         hr_zone = zone_for_hr(int(hr), h_zones) if hr_ok else None
         zone = apply_zone_mode(power_zone, hr_zone, hz.zone_mode)
+        if ctrl.state.manual_mode:
+            # Manual mode (HUD context menu): the hand-picked zone stays,
+            # exactly like in the real zone controller
+            zone = ctrl.state.current_zone
 
         # 6) Snapshot update – the HUD reads from here
         ctrl.state.ui_snapshot.update(

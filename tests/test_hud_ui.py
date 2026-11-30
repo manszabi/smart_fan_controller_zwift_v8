@@ -613,3 +613,93 @@ class TestManualModeMenu:
         assert win._lbl_power.text() == "250 W"
         assert win._lbl_hr.text() == "150 BPM"
         assert win._lbl_cool.text() == "MANUAL"
+
+    def test_real_context_menu_layout(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 1, 120.0, 110.0)
+        menu = win._build_menu()
+        texts = [a.text() for a in menu.actions()]
+        i = texts.index("Bezárás")
+        # Bezárás | — | Auto Manual Zona0..3 | — | Opacity ...
+        assert texts[i + 1] == ""                       # separator
+        assert texts[i + 2:i + 8] == [
+            "Auto", "Manual", "Zona0", "Zona1", "Zona2", "Zona3"]
+        assert texts[i + 8] == ""                       # separator
+        assert texts[i + 9].startswith("Opacity")
+        acts = {a.text(): a for a in menu.actions()}
+        assert all(acts[t].isCheckable() for t in
+                   ("Auto", "Manual", "Zona0", "Zona1", "Zona2", "Zona3"))
+        assert acts["Auto"].isChecked()
+        assert not any(acts[f"Zona{z}"].isEnabled() for z in range(4))
+
+    def test_real_menu_exclusive_zone_selection(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 0, 0.0, 90.0)
+        acts = {a.text(): a for a in
+                win._build_menu().actions()}
+        acts["Manual"].trigger()
+        for z in (2, 0, 3, 1):
+            acts = {a.text(): a for a in
+                    win._build_menu().actions()}
+            acts[f"Zona{z}"].trigger()
+            acts = {a.text(): a for a in
+                    win._build_menu().actions()}
+            checked = [k for k in range(4) if acts[f"Zona{k}"].isChecked()]
+            assert checked == [z]
+            win._update()
+            assert win._lbl_zone.text() == theme.ZONE_NAMES[z]
+            assert win._zone_bar._zone == z
+
+    def test_hud_labels_switch_between_modes(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 2, 200.0, 140.0)
+        win._update()
+        assert win._lbl_cool.text() == "INACTIVE"
+        ctrl.set_manual_mode(True)
+        win._update()
+        assert win._lbl_cool.text() == "MANUAL"
+        assert win._lbl_cool._hud_color == theme.LCARS_MAGENTA
+        assert win._lbl_zone.text() == theme.ZONE_NAMES[2]
+        ctrl.set_manual_mode(False)
+        win._update()
+        assert win._lbl_cool.text() == "INACTIVE"
+
+    def test_manual_label_fits_at_minimum_size(self, hud):
+        """A MANUAL felirat a minimális ablakméretnél sem vágódik le."""
+        win, ctrl = hud
+        ctrl.set_manual_mode(True)
+        _feed(ctrl, 3, 888.0, 188.0)
+        win.resize(win.minimumSize())
+        win.show()
+        QApplication.processEvents()
+        win._update()
+        QApplication.processEvents()
+        lbl = win._lbl_cool
+        assert lbl.fontMetrics().horizontalAdvance("MANUAL") <= lbl.contentsRect().width()
+        win.hide()
+
+    @staticmethod
+    def _text_brightness(menu, text):
+        """A menüpont legvilágosabb pixelének fényereje a renderelt menüben."""
+        from PySide6.QtCore import QPoint
+        menu.popup(QPoint(0, 0))
+        QApplication.processEvents()
+        img = menu.grab().toImage()
+        act = next(a for a in menu.actions() if a.text() == text)
+        r = menu.actionGeometry(act)
+        best = 0
+        for x in range(r.left(), r.right()):
+            for y in range(r.top(), r.bottom()):
+                c = img.pixelColor(x, y)
+                best = max(best, c.red() + c.green() + c.blue())
+        menu.close()
+        return best
+
+    def test_disabled_zone_items_render_dimmed(self, hud):
+        """Auto módban a Zona gombok láthatóan halványabbak (renderelve)."""
+        win, ctrl = hud
+        _feed(ctrl, 1, 120.0, 110.0)
+        auto = self._text_brightness(win._build_menu(), "Zona0")
+        ctrl.set_manual_mode(True)
+        manual = self._text_brightness(win._build_menu(), "Zona0")
+        assert auto < manual * 0.8, (auto, manual)
