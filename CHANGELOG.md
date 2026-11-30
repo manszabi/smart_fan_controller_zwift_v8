@@ -14,6 +14,56 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ## [Unreleased]
 
+### Javítva (negyedik átvilágítási kör)
+
+- **Leállításkor elmaradhatott a ventilátor kikapcsolása** (`app.py`): a
+  `controller.stop()` után azonnal beálló `shutdown_event` hatására a
+  `_run_until_shutdown` rögtön cancel-elte a controller taskot – éppen akkor,
+  amikor a `run()` `finally` ága a `LEVEL:0` / `ROLLER:0` parancsot küldte. A
+  BLE-szekvencia megszakadt, a ventilátor az utolsó fokozaton forgott tovább.
+  A controller mostantól `CONTROLLER_DRAIN_TIMEOUT` (= `SHUTDOWN_FAN_TIMEOUT`
+  + 1 s) időt kap a saját, korlátos leállítására, és csak utána cancel-elődik.
+  A függvény modulszintre került, így tesztelhető (új regressziós tesztek).
+- **Zwift API: visszavont tokennel végtelen 401-es kör** (`zwift_api/api.py`,
+  `runtime.py`): ha a Zwift a lejárati idő előtt érvénytelenítette a tokent
+  (pl. másik eszközről belépés), minden lekérés HTTP 401-gyel bukott, egészen a
+  token eredeti lejártáig. Új `AuthExpiredError` + `ZwiftAuth.invalidate()`:
+  401-re azonnali token-frissítés (vagy újra-bejelentkezés) történik.
+- **Zwift UDP transport bezárása rossz szálról** (`controller.py`): a
+  `stop()` a Qt főszálról hívta a `transport.close()`-t; most az asyncio
+  loopra ütemezve (`call_soon_threadsafe`), mint a task-cancel.
+- **`esp32_firmware/sender/ota.py` lefagyás**: ha az eszköz OTA közben, eredmény
+  nélkül bontott (reset, áramszünet, hatótáv), a `while not ota_done` ciklus
+  örökké várt. Most az eredményre *vagy* a bontásra vár.
+
+### Változott (negyedik átvilágítási kör)
+
+- **Függőségek a legfrissebb verziókra**: `bleak>=3.1.0`, `openant>=1.3.4`,
+  `requests>=2.34.0`, `PySide6>=6.12.0` (az első, ami a Python 3.15-öt is
+  támogatja), `pytest>=9.0`; a `pywinauto` csak Windowson települ. Új `build`
+  extra: `pyinstaller>=6.22`, `pyinstaller-hooks-contrib>=2026.10`.
+- **Python 3.15 támogatás**: a teljes tesztkészlet zöld Python 3.15.2 +
+  PySide6 6.12 alatt (DeprecationWarning = hiba). A CI mátrix 3.11–3.15, a HUD,
+  lint és csomag jobok 3.15-ön futnak.
+- **`setup_windows.bat`** (Windows 11 26H2): a `py` launcherrel a Python 3.15-öt
+  választja (tartalék: `py -3`, majd `python` – a Microsoft Store alias-stubot
+  futtatással kiszűri), ellenőrzi a ≥3.11 minimumot, a más Python-verzióval
+  készült vagy már nem futó `.venv`-et újraépíti, minden csomagot `--upgrade`-del
+  telepít, és a hibát nem nyeli el. A szöveg tisztán ASCII (a korábbi
+  ISO-8859-2 ékezetek `chcp 65001` alatt hibásan jelentek meg).
+- **`build_exe.bat`**: a venv Pythonját közvetlenül hívja, mindig frissíti a
+  PyInstallert és a hookokat, `--clean` buildet futtat, ellenőrzi a két exe
+  létrejöttét, és figyelmeztet a SmartScreen / Smart App Control viselkedésére.
+  A `run.bat`, `hud_test\hud_test.bat` és a firmware `sender\run.bat` is a
+  venv Pythonját használja.
+- **`smart_fan_controller.spec`**: a PyInstaller 6-ban megszűnt `cipher` /
+  `win_*` argumentumok törölve, a bleak WinRT backend összes almodulja
+  `collect_submodules`-szal kerül be (a bleak 3.x új `adapter`/`util` modulja
+  hiányzott volna), a felesleges stdlib hidden importok törölve, UPX kikapcsolva
+  (Defender téves riasztás / Qt plugin sérülés kockázata).
+- A `zwift_api` `DEFAULT_POLL_INTERVAL` (5.0) igazítva a séma 3.0-s
+  alapértékéhez.
+
 ### Javítva (harmadik átvilágítási kör)
 
 - **A `zero_power_immediate` / `zero_hr_immediate` átszivárgott az

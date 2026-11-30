@@ -74,7 +74,7 @@ A `.github/workflows/tests.yml` minden push/PR esetén négy jobot futtat:
 
 | Job | Mit fed le |
 |---|---|
-| `core` | Ubuntu + Windows × Python 3.11–3.14, **PySide6 nélkül** – ez a headless út (a conftest stubjai lépnek életbe) |
+| `core` | Ubuntu + Windows × Python 3.11–3.15, **PySide6 nélkül** – ez a headless út (a conftest stubjai lépnek életbe) |
 | `hud` | Windows + Ubuntu, valódi PySide6, `QT_QPA_PLATFORM=offscreen` – a HUD UI tesztek |
 | `lint` | `ruff` szűk, hibaosztály-orientált szabálykészlettel (nem stílus-ellenőrzés) |
 | `package` | wheel építése + annak ellenőrzése, hogy a fontok, hangok és a `settings.default.json` tényleg benne vannak |

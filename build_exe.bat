@@ -1,5 +1,7 @@
 @echo off
+setlocal EnableExtensions
 chcp 65001 >nul 2>&1
+cd /d "%~dp0"
 title Smart Fan Controller - Build EXE
 
 echo ========================================
@@ -7,63 +9,76 @@ echo  Smart Fan Controller - Build EXE
 echo ========================================
 echo.
 
-:: Check venv
-if not exist ".venv\Scripts\activate.bat" (
+:: A venv Pythonjat kozvetlenul hivjuk (nem activate.bat): igy a build
+:: biztosan a .venv csomagjaival fut, akkor is, ha a PATH-on mas Python van.
+set "VENV_PY=.venv\Scripts\python.exe"
+if not exist "%VENV_PY%" (
     echo [HIBA] Virtualis kornyezet nem talalhato!
     echo        Futtasd eloszor: setup_windows.bat
-    pause
-    exit /b 1
+    goto :fail
 )
 
-call .venv\Scripts\activate.bat
+for /f "delims=" %%v in ('%VENV_PY% -c "import platform; print(platform.python_version())"') do set "PYVER=%%v"
+echo [OK] Python a .venv-ben: %PYVER%
 
-:: Install PyInstaller if needed
-python -m pip show pyinstaller >nul 2>&1
+:: Build-eszkozok mindig a legfrissebb kompatibilis verzioval: a
+:: pyinstaller-hooks-contrib hozza a PySide6 / bleak / pywin32 hookokat,
+:: egy regi hooks-csomag a friss PySide6-tal hianyos exe-t epithet.
+echo.
+echo PyInstaller es hookok frissitese...
+%VENV_PY% -m pip install --upgrade "pyinstaller>=6.22" "pyinstaller-hooks-contrib>=2026.10"
 if errorlevel 1 (
-    echo PyInstaller telepitese...
-    python -m pip install pyinstaller
-    echo.
+    echo [HIBA] PyInstaller telepitese sikertelen!
+    goto :fail
 )
 
-:: Install pywinauto if needed (Zwift auto-launch)
-python -m pip show pywinauto >nul 2>&1
+:: A futasidoju fuggosegek megletenek ellenorzese - a hianyzo csomag nem
+:: buktatja a buildet, csak csendben kimarad az exe-bol (pl. HUD nelkul).
+%VENV_PY% -c "import bleak, openant, requests, PySide6, pywinauto" >nul 2>&1
 if errorlevel 1 (
-    echo pywinauto telepitese (Zwift auto-launch)...
-    python -m pip install pywinauto
     echo.
+    echo Hianyzo fuggoseg - requirements.txt telepitese...
+    %VENV_PY% -m pip install --upgrade -r requirements.txt
+    if errorlevel 1 (
+        echo [HIBA] Fuggosegek telepitese sikertelen! Futtasd: setup_windows.bat
+        goto :fail
+    )
 )
 
-:: Install PySide6 if needed (HUD ablak)
-python -m pip show PySide6 >nul 2>&1
-if errorlevel 1 (
-    echo PySide6 telepitese (HUD ablak)...
-    python -m pip install PySide6
-    echo.
-)
-
+echo.
 echo Build inditas...
 echo.
-python -m PyInstaller smart_fan_controller.spec --noconfirm
-
+:: --clean: a korabbi build cache eldobasa - Python- vagy csomagfrissites
+:: utan a regi cache hibas/vegyes exe-t eredmenyezhet.
+%VENV_PY% -m PyInstaller smart_fan_controller.spec --noconfirm --clean
 if errorlevel 1 (
     echo.
     echo [HIBA] Build sikertelen!
-    pause
-    exit /b 1
+    goto :fail
 )
 
-:: Copy settings to dist (a Zwift API beallitasok is ebben a fajlban vannak,
-:: a "zwift_api" szekcioban - nincs kulon zwift_api_settings.json tobbe).
+if not exist "dist\SmartFanController\SmartFanController.exe" (
+    echo [HIBA] A SmartFanController.exe nem jott letre!
+    goto :fail
+)
+if not exist "dist\SmartFanController\zwift_api_polling.exe" (
+    echo [HIBA] A zwift_api_polling.exe nem jott letre!
+    goto :fail
+)
+
+:: Settings masolasa a dist-be (a Zwift API beallitasok is ebben a fajlban
+:: vannak, a "zwift_api" szekcioban). Egy mar meglevo dist\...\settings.json
+:: NEM irodik felul.
 echo.
 echo Settings fajl masolasa...
-if not exist "dist\SmartFanController\settings.json" (
-    if exist "settings.json" (
-        copy settings.json "dist\SmartFanController\settings.json" >nul
-        echo [OK] settings.json masolva
-    ) else (
-        copy settings.example.json "dist\SmartFanController\settings.json" >nul
-        echo [OK] settings.example.json masolva mint settings.json
-    )
+if exist "dist\SmartFanController\settings.json" (
+    echo [OK] dist\SmartFanController\settings.json mar letezik - nem irtam felul
+) else if exist "settings.json" (
+    copy /y settings.json "dist\SmartFanController\settings.json" >nul
+    echo [OK] settings.json masolva
+) else (
+    copy /y settings.example.json "dist\SmartFanController\settings.json" >nul
+    echo [OK] settings.example.json masolva settings.json neven
 )
 
 echo.
@@ -79,4 +94,17 @@ echo A teljes dist\SmartFanController mappat masold oda,
 echo ahol hasznalni szeretned. A settings.json-t szerkeszd
 echo a sajat beallitasaiddal.
 echo.
+echo Megjegyzes: az alairatlan exe-nel a SmartScreen elso inditaskor
+echo figyelmeztethet - "Tovabbi informacio" - "Futtatas mindenkeppen".
+echo Bekapcsolt Smart App Control mellett a Windows 11 az alairatlan exe-t
+echo teljesen blokkolhatja - ilyenkor futtasd forrasbol: run.bat
+echo.
 pause
+endlocal
+exit /b 0
+
+:fail
+echo.
+pause
+endlocal
+exit /b 1

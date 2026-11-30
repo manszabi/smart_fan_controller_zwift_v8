@@ -22,6 +22,7 @@ import signal
 import sys
 import threading
 import warnings
+from collections.abc import Coroutine
 from typing import Any
 
 # COM init threading model – Qt needs APARTMENTTHREADED (OLE/DnD), and it
@@ -87,6 +88,50 @@ try:
     from smart_fan_controller.ui import HUDWindow  # type: ignore[assignment]
 except ImportError:
     pass
+
+
+# How long the controller coroutine may keep running after the shutdown
+# event, to finish its own bounded fan-stop sequence (FanController.stop()
+# has already cancelled its tasks by then). Must stay below
+# SHUTDOWN_JOIN_TIMEOUT so the asyncio thread still exits in time.
+CONTROLLER_DRAIN_TIMEOUT = FanController.SHUTDOWN_FAN_TIMEOUT + 1.0
+
+
+async def _run_until_shutdown(
+    controller_coro: Coroutine[Any, Any, None],
+    shutdown_event: asyncio.Event,
+    drain_timeout: float = CONTROLLER_DRAIN_TIMEOUT,
+) -> None:
+    """Run the controller coroutine until it ends or shutdown_event is set.
+
+    On shutdown the controller task is NOT cancelled right away: by the
+    time the event is set, FanController.stop() has already cancelled the
+    controller's own tasks, and run() is busy in its ``finally`` block
+    sending LEVEL:0 / ROLLER:0 to the fan. Cancelling it at that moment
+    aborted the fan-stop sequence and left the fan running at its last
+    level. It gets ``drain_timeout`` seconds to finish on its own and is
+    only cancelled after that.
+    """
+    controller_task = asyncio.create_task(controller_coro)
+    shutdown_task = asyncio.create_task(shutdown_event.wait())
+    await asyncio.wait(
+        [controller_task, shutdown_task],
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if not controller_task.done():
+        await asyncio.wait([controller_task], timeout=drain_timeout)
+    for t in (controller_task, shutdown_task):
+        if t.done():
+            continue
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+    # Surface a crash of the controller (run_asyncio logs it with the
+    # traceback) instead of an unretrieved-exception warning at exit.
+    if not controller_task.cancelled():
+        controller_task.result()
 
 
 def main() -> None:
@@ -185,26 +230,13 @@ def main() -> None:
 
     loop_ready = threading.Event()
 
-    async def _run_until_shutdown() -> None:
-        """Run the controller until shutdown_event."""
-        controller_task = asyncio.create_task(controller.run())
-        shutdown_task = asyncio.create_task(shutdown_event.wait())
-        _done, pending = await asyncio.wait(
-            [controller_task, shutdown_task],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for t in pending:
-            t.cancel()
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
-
     def run_asyncio() -> None:
         # Signal that the event loop runs and is ready to accept work
         loop.call_soon(loop_ready.set)
         try:
-            loop.run_until_complete(_run_until_shutdown())
+            loop.run_until_complete(
+                _run_until_shutdown(controller.run(), shutdown_event)
+            )
         except Exception as exc:
             # Fix #22: log the full traceback
             logger.error(f"AsyncioThread hiba: {exc}", exc_info=True)

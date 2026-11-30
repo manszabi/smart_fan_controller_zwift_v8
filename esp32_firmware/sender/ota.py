@@ -52,6 +52,10 @@ async def scan_devices():
 async def start_ota(ble_address: str, file_name: str):
     device = await BleakScanner.find_device_by_address(ble_address, timeout=20.0)
     disconnected_event = asyncio.Event()
+    # Az OTA-eredmeny (0x0F) jelzese - a regi `while not ota_done: sleep()`
+    # ciklus orokre lefagyott, ha az eszkoz kozben bontott (reset, aramszunet,
+    # hatotav), mert eredmeny-csomag soha nem jott.
+    result_event = asyncio.Event()
 
     def handle_disconnect(_: BleakClient):
         print(": Device disconnected")
@@ -78,6 +82,7 @@ async def start_ota(ble_address: str, file_name: str):
             global ota_done, ota_success
             ota_success = ("OTA done" in msg) and ("FAILED" not in msg) and ("Not finished" not in msg)
             ota_done = True
+            result_event.set()
 
     def printProgressBar(iteration, total, prefix='', suffix='', decimals=1, length=100, fill='█', printEnd="\r"):
         """
@@ -165,15 +170,21 @@ async def start_ota(ble_address: str, file_name: str):
         otaInfo = bytearray([0xFF, fileParts >> 8, fileParts & 0xFF, MTU >> 8, MTU & 0xFF])
         await send_data(client, otaInfo, False)
 
-        while not ota_done:
-            await asyncio.sleep(1.0)
+        # Eredmenyre VAGY bontasra varunk - amelyik elobb jon
+        result_wait = asyncio.create_task(result_event.wait())
+        disc_wait = asyncio.create_task(disconnected_event.wait())
+        await asyncio.wait({result_wait, disc_wait}, return_when=asyncio.FIRST_COMPLETED)
+        for t in (result_wait, disc_wait):
+            t.cancel()
 
-        if ota_success:
+        if not ota_done:
+            print("\n-----------OTA FAILED — az eszköz eredmény nélkül bontott--------------")
+        elif ota_success:
             print("Waiting for reboot/disconnect... ", end="", flush=True)
             try:
                 await asyncio.wait_for(disconnected_event.wait(), timeout=20.0)
                 print("\n-----------Complete--------------")
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 print("\n(timeout: nincs disconnect 20s alatt — ellenőrizd az eszközt)")
         else:
             print("-----------OTA FAILED — lásd a fenti 'OTA result'-ot--------------")

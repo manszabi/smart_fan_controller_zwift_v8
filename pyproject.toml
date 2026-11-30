@@ -8,8 +8,8 @@ name = "smart-fan-controller-zwift"
 dynamic = ["version"]
 description = "Zwift-integrált okos ventilátor vezérlő – BLE, ANT+, Zwift UDP adatforrásokkal"
 # 3.11+: enum.StrEnum, beépített TimeoutError-alias, modern asyncio.
-# Gyakorlati felső határ jelenleg a 3.14: a HUD-hoz kellő PySide6 6.11 még
-# nem támogatja a 3.15-öt (a program 3.15-ön is elindul, de HUD nélkül).
+# Ajánlott (és a Windows build célja): Python 3.15 – a PySide6 6.12-től a
+# HUD is támogatja. A felső határt a PySide6 szabja (jelenleg <3.16).
 requires-python = ">=3.11"
 license = {text = "MIT"}
 classifiers = [
@@ -17,26 +17,30 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
 ]
 
 dependencies = [
-    "bleak>=1.0.0",
+    "bleak>=3.1.0",
 ]
 
 [project.optional-dependencies]
-ant = ["openant>=1.3.0"]
-zwift = ["requests>=2.32.0"]
-ui = ["PySide6>=6.7.0"]
-autolaunch = ["pywinauto>=0.6.9"]
+ant = ["openant>=1.3.4"]
+zwift = ["requests>=2.34.0"]
+ui = ["PySide6>=6.12.0"]
+autolaunch = ["pywinauto>=0.6.9; sys_platform == 'win32'"]
 all = [
-    "bleak>=1.0.0",
-    "openant>=1.3.0",
-    "requests>=2.32.0",
-    "PySide6>=6.7.0",
-    "pywinauto>=0.6.9",
+    "bleak>=3.1.0",
+    "openant>=1.3.4",
+    "requests>=2.34.0",
+    "PySide6>=6.12.0",
+    "pywinauto>=0.6.9; sys_platform == 'win32'",
 ]
 # Fejlesztői/teszt függőségek: pip install -e ".[dev]"
-dev = ["pytest>=8.0"]
+dev = ["pytest>=9.0"]
+# Windows exe build (build_exe.bat): pip install -e ".[build]"
+build = ["pyinstaller>=6.22", "pyinstaller-hooks-contrib>=2026.10"]
 
 [project.scripts]
 smart-fan-controller = "zwift_fan_controller:main"

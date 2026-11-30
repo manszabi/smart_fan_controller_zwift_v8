@@ -559,9 +559,10 @@ partícióval. A pinkiosztást a firmware a cél-chip szerint automatikusan vál
 > A forrás **mindkét stackkel** fordul (a fenti feltétel a NimBLE hiányát nézi), a CI
 > viszont a 3.3.11-et fordítja.
 
-**Claude Code on the web:** a toolchaint a `.claude/hooks/session-start.sh`
-SessionStart hook automatikusan telepíti minden munkamenet indulásakor
-(arduino-cli + esp32 core + OneButton + ctags + partíció). Fordítás:
+**Claude Code on the web:** az eredeti firmware-repóban a toolchaint egy
+`.claude/hooks/session-start.sh` SessionStart hook telepítette; ebbe a
+másolatba (`smart_fan_controller_zwift_v8/esp32_firmware`) a hook és a firmware-CI
+**nem** került át — itt a lenti „Manuálisan" lépésekkel kell telepíteni. Fordítás:
 
 ```bash
 ./build.sh                 # fordítás C3-ra (alapértelmezett)

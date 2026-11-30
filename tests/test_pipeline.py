@@ -666,3 +666,116 @@ class TestZeroImmediateIsScopedToTheActiveZoneMode:
             ZoneMode.HIGHER_WINS, zero_power=False, zero_hr=True,
             power_zone=0, hr_zone=0,
         ) is True
+
+
+class TestShutdownDoesNotAbortFanStop:
+    """A leállítás nem szakíthatja félbe a LEVEL:0 küldést.
+
+    A shutdown_event a controller.stop() után azonnal beáll, miközben a
+    run() ``finally`` ága még a ventilátor leállító BLE-szekvenciáját
+    küldi. Korábban a _run_until_shutdown ekkor rögtön cancel-elte a
+    controller taskot, így a LEVEL:0 elmaradt és a ventilátor az utolsó
+    fokozaton forgott tovább.
+    """
+
+    def test_controller_finishes_its_shutdown_sequence(self):
+        from smart_fan_controller.app import _run_until_shutdown
+
+        sent: list[str] = []
+
+        async def scenario():
+            shutdown_event = asyncio.Event()
+            inner = asyncio.create_task(asyncio.sleep(60))
+
+            async def fake_run():
+                try:
+                    await inner
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    await asyncio.sleep(0.2)  # BLE írás ideje
+                    sent.append("LEVEL:0")
+
+            runner = asyncio.create_task(
+                _run_until_shutdown(fake_run(), shutdown_event, drain_timeout=2.0)
+            )
+            await asyncio.sleep(0.05)
+            inner.cancel()          # controller.stop()
+            shutdown_event.set()    # _finish_shutdown()
+            await runner
+
+        asyncio.run(scenario())
+        assert sent == ["LEVEL:0"]
+
+    def test_stuck_controller_is_cancelled_after_drain_timeout(self):
+        from smart_fan_controller.app import _run_until_shutdown
+
+        async def scenario():
+            shutdown_event = asyncio.Event()
+
+            async def stuck_run():
+                await asyncio.sleep(60)
+
+            shutdown_event.set()
+            t0 = time.monotonic()
+            await _run_until_shutdown(stuck_run(), shutdown_event, drain_timeout=0.2)
+            return time.monotonic() - t0
+
+        elapsed = asyncio.run(scenario())
+        assert elapsed < 1.0, f"a leállítás {elapsed:.1f}s-ig tartott"
+
+
+class TestZwiftTokenRejected:
+    """HTTP 401 → kényszerített token-frissítés, nem végtelen 401-es kör."""
+
+    def test_401_invalidates_token_and_refreshes(self):
+        import threading
+
+        from smart_fan_controller.zwift_api import runtime
+        from smart_fan_controller.zwift_api.api import AuthExpiredError
+
+        stop = threading.Event()
+        calls: list[str] = []
+
+        class _Auth:
+            def ensure_valid_token(self):
+                calls.append("ensure")
+
+            def invalidate(self):
+                calls.append("invalidate")
+
+        class _Client:
+            n = 0
+
+            def get_active_world(self, rider_id):
+                return 1
+
+            def get_player_state(self, world_id, rider_id):
+                _Client.n += 1
+                if _Client.n == 1:
+                    raise AuthExpiredError("401")
+                stop.set()
+                return {"riderId": rider_id, "power": 100, "heartrate": 120}
+
+        class _Bc:
+            def send(self, data):
+                pass
+
+            def log_console(self, data):
+                pass
+
+        orig_backoff = runtime._backoff_seconds
+        orig_running = runtime._is_zwift_running
+        runtime._backoff_seconds = lambda n, cap=30.0: 0.0
+        runtime._is_zwift_running = lambda: True
+        try:
+            runtime.run_polling_loop(
+                _Client(), _Auth(), runtime.ZwiftDataStore(), _Bc(), stop, 42,
+                poll_interval=0.01,
+            )
+        finally:
+            runtime._backoff_seconds = orig_backoff
+            runtime._is_zwift_running = orig_running
+
+        assert "invalidate" in calls
+        assert _Client.n == 2
