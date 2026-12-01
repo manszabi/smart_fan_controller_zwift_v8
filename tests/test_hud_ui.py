@@ -1069,3 +1069,56 @@ def test_to_thread_works_with_pyside6_loaded(order):
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip().endswith("42")
+
+
+# ─────────────── jobb klikk menü mérete követi a HUD skálát ───────────────
+
+class TestContextMenuScale:
+    @staticmethod
+    def _menu_metrics(win):
+        menu = win._build_menu()
+        menu.ensurePolished()
+        return menu.font().pointSize(), menu.sizeHint()
+
+    def test_default_scale_keeps_original_10pt(self, hud):
+        win, _ = hud
+        win._set_scale(1.0)
+        pt, _ = self._menu_metrics(win)
+        assert pt == 10
+
+    def test_bigger_hud_gives_bigger_menu(self, hud):
+        win, _ = hud
+        win._set_scale(1.0)
+        pt1, size1 = self._menu_metrics(win)
+        win._set_scale(2.0)
+        pt2, size2 = self._menu_metrics(win)
+        assert pt1 == 10
+        assert pt2 == 20
+        assert size2.width() > size1.width() * 1.5
+        assert size2.height() > size1.height() * 1.5
+
+    def test_shrunk_hud_never_below_10pt(self, hud):
+        win, _ = hud
+        win._set_scale(0.5)
+        pt, _ = self._menu_metrics(win)
+        assert pt == 10
+
+    def test_resize_drives_menu_size(self, hud, app):
+        """Valódi átméretezés (ahogy a felhasználó húzza) → nagyobb menü."""
+        win, _ = hud
+        win.show()
+        app.processEvents()
+        pt_small, _ = self._menu_metrics(win)
+        win.resize(win.width() * 2, win.height() * 2)
+        app.processEvents()
+        pt_big, _ = self._menu_metrics(win)
+        assert pt_big > pt_small
+        win.hide()
+
+    def test_volume_submenu_scales_too(self, hud):
+        win, _ = hud
+        win._set_scale(2.0)
+        menu = win._build_menu()
+        sub = next(a.menu() for a in menu.actions() if a.menu() is not None)
+        sub.ensurePolished()
+        assert sub.font().pointSize() == 20
