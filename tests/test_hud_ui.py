@@ -1036,3 +1036,36 @@ class TestHudTestHarnessFanHold:
         panel._hold_since -= FAN_HOLD_ON_DROPOUT_S
         panel._tick()
         assert ctrl.state.ui_snapshot.read()[0] == 0   # biztonsági leállás
+
+
+# ─────────── Python 3.15 + PySide6: asyncio.to_thread (Zwift auto-launch) ───────────
+
+@pytest.mark.parametrize("order", ["qt-first", "package-first"])
+def test_to_thread_works_with_pyside6_loaded(order):
+    """Python 3.15-ön a PySide6 betöltése után a lazy ThreadPoolExecutor
+    nem oldódott fel → asyncio.to_thread() TypeError-ral elszállt (ezzel
+    indul a Zwift auto-launch). Friss interpreterben, mindkét sorrendben."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    imports = (
+        "import PySide6.QtWidgets; import smart_fan_controller"
+        if order == "qt-first" else
+        "import smart_fan_controller; import PySide6.QtWidgets"
+    )
+    code = (
+        f"{imports}\n"
+        "import asyncio\n"
+        "async def m():\n"
+        "    return await asyncio.to_thread(lambda: 42)\n"
+        "print(asyncio.run(m()))\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    res = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, capture_output=True,
+        text=True, timeout=120,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip().endswith("42")

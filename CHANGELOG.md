@@ -29,6 +29,14 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ### Javítva
 
+- **Python 3.15 + PySide6: elszálló `asyncio.to_thread()`**
+  (`smart_fan_controller/__init__.py`): Python 3.15 a
+  `concurrent.futures.ThreadPoolExecutor`-t lazy importtal tölti be, és a
+  PySide6 betöltése után ez már nem oldódik fel – az asyncio alapértelmezett
+  executora (`asyncio.to_thread`, ezzel indul a Zwift auto-launch) `TypeError:
+  'lazy_import' object is not callable` hibával elszállt. A csomag induláskor
+  a valódi osztályt köti be, az importsorrendtől függetlenül. Regressziós
+  teszt friss interpreterben, mindkét sorrendben.
 - **Beragadt watt/pulzus érték a HUD-on Auto módban** (`processors.py`): a
   kiesett forrás kijelzett értéke eddig csak akkor törlődött, ha a dropout
   checker a futó ventilátort leállította. 0-s zónánál (pl. megállás után
