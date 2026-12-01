@@ -82,6 +82,9 @@ class HUDWindow(QWidget):
 
     UPDATE_INTERVAL_MS = 500
 
+    # Context menu font size at scale 1.0 (and its floor when shrunk)
+    MENU_BASE_PT = 10
+
     # Absolute floor for the window size – the effective minimum is the
     # measured readable minimum (see _calibrate_sizing), never less than this
     MIN_W = 220
@@ -776,10 +779,18 @@ class HUDWindow(QWidget):
         self._build_menu().exec(self.mapToGlobal(pos))
 
     def _build_menu(self) -> QMenu:
-        """Build the context menu (separate from exec() so it is testable)."""
+        """Build the context menu (separate from exec() so it is testable).
+
+        The menu follows the HUD scale like the rest of the window: a
+        bigger HUD gets a bigger menu. Never below the original 10 pt, so
+        the default and the shrunk HUD keep the menu as it was.
+        """
+        menu_pt = max(self.MENU_BASE_PT, round(self.MENU_BASE_PT * self._scale))
+        sep_margin_v = max(3, round(3 * self._scale))
+        sep_margin_h = max(6, round(6 * self._scale))
         menu_ss = (
             f"QMenu {{ background-color: #001828; color: {self.LCARS_CYAN}; "
-            f"font-family: '{self._font_family}'; font-size: 10pt; }}"
+            f"font-family: '{self._font_family}'; font-size: {menu_pt}pt; }}"
             f"QMenu::item:selected {{ background-color: {self.LCARS_BLUE}; "
             f"color: white; }}"
             # Disabled items (Zona0–3 in Auto mode) must look inactive –
@@ -788,7 +799,7 @@ class HUDWindow(QWidget):
             f"QMenu::item:disabled {{ color: {self.TEXT_DIM}; "
             f"background-color: transparent; }}"
             f"QMenu::separator {{ height: 1px; background: {self.LCARS_CYAN_DIM}; "
-            f"margin: 3px 6px; }}"
+            f"margin: {sep_margin_v}px {sep_margin_h}px; }}"
         )
         menu = QMenu(self)
         menu.setStyleSheet(menu_ss)

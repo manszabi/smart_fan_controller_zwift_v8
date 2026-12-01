@@ -29,6 +29,10 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ### Javítva
 
+- **A jobb klikk menü nem nőtt a HUD-dal** (`ui/window.py`): a menü fix
+  10 pt-os betűvel épült, így nagyított HUD mellett aprónak hatott. Mostantól
+  a HUD skálájával arányosan nő (a hangerő almenüvel együtt); alapméreten és
+  kicsinyítve a megszokott 10 pt marad.
 - **Python 3.15 + PySide6: elszálló `asyncio.to_thread()`**
   (`smart_fan_controller/__init__.py`): Python 3.15 a
   `concurrent.futures.ThreadPoolExecutor`-t lazy importtal tölti be, és a
