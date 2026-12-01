@@ -561,3 +561,478 @@ def test_hud_survives_a_missing_qtmultimedia(monkeypatch, caplog):
     mgr.set_volume(0.4)
     mgr.cleanup()
     assert any("QtMultimedia" in r.getMessage() for r in caplog.records)
+
+
+# ─────────────────────────── manuális mód menü ───────────────────────────
+
+def _mode_actions(win):
+    from PySide6.QtWidgets import QMenu
+    menu = QMenu(win)
+    win._add_fan_mode_actions(menu)
+    acts = {a.text(): a for a in menu.actions() if a.text()}
+    return menu, acts
+
+
+class TestManualModeMenu:
+    def test_auto_mode_disables_zone_buttons(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 2, 200.0, 140.0)
+        _, acts = _mode_actions(win)
+        assert acts["Auto"].isChecked() and not acts["Manual"].isChecked()
+        for z in range(4):
+            assert not acts[f"Zona{z}"].isEnabled()
+            assert not acts[f"Zona{z}"].isChecked()
+
+    def test_manual_mode_enables_exactly_one_zone(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 2, 200.0, 140.0)
+        _, acts = _mode_actions(win)
+        acts["Manual"].trigger()
+        assert ctrl.manual_mode
+        _, acts = _mode_actions(win)
+        assert acts["Manual"].isChecked()
+        assert [acts[f"Zona{z}"].isChecked() for z in range(4)] == [
+            False, False, True, False]
+        assert all(acts[f"Zona{z}"].isEnabled() for z in range(4))
+
+        acts["Zona3"].trigger()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        _, acts = _mode_actions(win)
+        assert [acts[f"Zona{z}"].isChecked() for z in range(4)] == [
+            False, False, False, True]
+
+        acts["Auto"].trigger()
+        assert not ctrl.manual_mode
+
+    def test_manual_mode_still_shows_power_hr(self, hud):
+        win, ctrl = hud
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(1)
+        _feed(ctrl, 1, 250.0, 150.0)
+        win._update()
+        assert win._lbl_power.text() == "250 W"
+        assert win._lbl_hr.text() == "150 BPM"
+        assert win._lbl_cool.text() == "MANUAL"
+
+    def test_real_context_menu_layout(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 1, 120.0, 110.0)
+        menu = win._build_menu()
+        texts = [a.text() for a in menu.actions()]
+        i = texts.index("Bezárás")
+        # Bezárás | — | Auto Manual Zona0..3 | — | Opacity ...
+        assert texts[i + 1] == ""                       # separator
+        assert texts[i + 2:i + 8] == [
+            "Auto", "Manual", "Zona0", "Zona1", "Zona2", "Zona3"]
+        assert texts[i + 8] == ""                       # separator
+        assert texts[i + 9].startswith("Opacity")
+        acts = {a.text(): a for a in menu.actions()}
+        assert all(acts[t].isCheckable() for t in
+                   ("Auto", "Manual", "Zona0", "Zona1", "Zona2", "Zona3"))
+        assert acts["Auto"].isChecked()
+        assert not any(acts[f"Zona{z}"].isEnabled() for z in range(4))
+
+    def test_real_menu_exclusive_zone_selection(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 0, 0.0, 90.0)
+        acts = {a.text(): a for a in
+                win._build_menu().actions()}
+        acts["Manual"].trigger()
+        for z in (2, 0, 3, 1):
+            acts = {a.text(): a for a in
+                    win._build_menu().actions()}
+            acts[f"Zona{z}"].trigger()
+            acts = {a.text(): a for a in
+                    win._build_menu().actions()}
+            checked = [k for k in range(4) if acts[f"Zona{k}"].isChecked()]
+            assert checked == [z]
+            win._update()
+            assert win._lbl_zone.text() == theme.ZONE_NAMES[z]
+            assert win._zone_bar._zone == z
+
+    def test_hud_labels_switch_between_modes(self, hud):
+        win, ctrl = hud
+        _feed(ctrl, 2, 200.0, 140.0)
+        win._update()
+        assert win._lbl_cool.text() == "INACTIVE"
+        ctrl.set_manual_mode(True)
+        win._update()
+        assert win._lbl_cool.text() == "MANUAL"
+        assert win._lbl_cool._hud_color == theme.LCARS_MAGENTA
+        assert win._lbl_zone.text() == theme.ZONE_NAMES[2]
+        ctrl.set_manual_mode(False)
+        win._update()
+        assert win._lbl_cool.text() == "INACTIVE"
+
+    def test_manual_label_fits_at_minimum_size(self, hud):
+        """A MANUAL felirat a minimális ablakméretnél sem vágódik le."""
+        win, ctrl = hud
+        ctrl.set_manual_mode(True)
+        _feed(ctrl, 3, 888.0, 188.0)
+        win.resize(win.minimumSize())
+        win.show()
+        QApplication.processEvents()
+        win._update()
+        QApplication.processEvents()
+        lbl = win._lbl_cool
+        assert lbl.fontMetrics().horizontalAdvance("MANUAL") <= lbl.contentsRect().width()
+        win.hide()
+
+    @staticmethod
+    def _text_brightness(menu, text):
+        """A menüpont legvilágosabb pixelének fényereje a renderelt menüben."""
+        from PySide6.QtCore import QPoint
+        menu.popup(QPoint(0, 0))
+        QApplication.processEvents()
+        img = menu.grab().toImage()
+        act = next(a for a in menu.actions() if a.text() == text)
+        r = menu.actionGeometry(act)
+        best = 0
+        for x in range(r.left(), r.right()):
+            for y in range(r.top(), r.bottom()):
+                c = img.pixelColor(x, y)
+                best = max(best, c.red() + c.green() + c.blue())
+        menu.close()
+        return best
+
+    def test_disabled_zone_items_render_dimmed(self, hud):
+        """Auto módban a Zona gombok láthatóan halványabbak (renderelve)."""
+        win, ctrl = hud
+        _feed(ctrl, 1, 120.0, 110.0)
+        auto = self._text_brightness(win._build_menu(), "Zona0")
+        ctrl.set_manual_mode(True)
+        manual = self._text_brightness(win._build_menu(), "Zona0")
+        assert auto < manual * 0.8, (auto, manual)
+
+
+# ─────────────────────── hud_test szimulátor + manuális mód ───────────────────────
+
+@pytest.fixture()
+def harness(app):
+    from hud_test.run_hud_test import HudTestPanel
+    ctrl = FakeController()
+    panel = HudTestPanel(ctrl)
+    panel._timer.stop()
+    win = HUDWindow(ctrl, app)
+    win._timer.stop()
+    yield win, ctrl, panel
+    win.sound.cleanup()
+    win.deleteLater()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def _age_harness(panel, ctrl, secs):
+    """A szimulátor utolsó jel-időpontjait secs-szel a múltba tolja."""
+    panel._held = {k: (v, t - secs) for k, (v, t) in panel._held.items()}
+    for h in (ctrl._zwift_udp, ctrl._antplus_handler, ctrl._ble_sensor_handler):
+        h.power_lastdata -= secs if h.power_lastdata else 0
+        h.hr_lastdata -= secs if h.hr_lastdata else 0
+
+
+def _menu_acts(win):
+    return {a.text(): a for a in win._build_menu().actions() if a.text()}
+
+
+class TestHudTestHarnessManualMode:
+    def _manual_slider_mode(self, panel, watts):
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(watts)
+        panel._tick()
+
+    def test_auto_simulation_drives_zone(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        win._update()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        assert panel.lbl_mode.text() == "AUTO"
+        assert panel.chk_cooldown.isEnabled()
+
+    def test_manual_zone_survives_simulation_ticks(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        _menu_acts(win)["Manual"].trigger()
+        _menu_acts(win)["Zona1"].trigger()
+        for watts in (300, 50, 400):
+            panel.sld_power.setValue(watts)
+            panel._tick()
+            win._update()
+            z, p, _ = ctrl.state.ui_snapshot.read()
+            assert z == 1 and p == watts      # zóna marad, kijelzés frissül
+            assert win._lbl_power.text() == f"{watts} W"
+        assert panel.lbl_mode.text() == "MANUAL – Zona1"
+        assert win._lbl_cool.text() == "MANUAL"
+        acts = _menu_acts(win)
+        assert [acts[f"Zona{k}"].isChecked() for k in range(4)] == [
+            False, True, False, False]
+
+    def test_manual_auto_wave_does_not_override(self, harness):
+        _win, ctrl, panel = harness
+        panel._tick()
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(2)
+        panel._t0 -= 37.0                     # a hullám máshol jár
+        for _ in range(5):
+            panel._t0 -= 5.0
+            panel._tick()
+            assert ctrl.state.ui_snapshot.read()[0] == 2
+
+    def test_manual_stops_cooldown_and_locks_checkbox(self, harness):
+        win, ctrl, panel = harness
+        panel.chk_cooldown.setChecked(True)   # 120 s cooldown indul
+        panel._tick()
+        win._update()
+        assert ctrl.cooldown_ctrl.snapshot()[0]
+        _menu_acts(win)["Manual"].trigger()
+        panel._tick()
+        win._update()
+        assert not ctrl.cooldown_ctrl.snapshot()[0]
+        assert not panel.chk_cooldown.isChecked()
+        assert not panel.chk_cooldown.isEnabled()
+        assert win._lbl_cool.text() == "MANUAL"
+        _menu_acts(win)["Auto"].trigger()
+        panel._tick()
+        win._update()
+        assert panel.chk_cooldown.isEnabled()
+        assert win._lbl_cool.text() == "INACTIVE"   # nem éled újra
+
+    def test_manual_signal_loss_keeps_zone(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(2)
+        panel.chk_power_signal.setChecked(False)
+        panel.chk_hr_signal.setChecked(False)
+        panel._tick()
+        win._update()
+        assert ctrl.state.ui_snapshot.read()[0] == 2
+        assert win._lbl_power.text() == "250 W"      # még a kiesési időn belül
+        _age_harness(panel, ctrl, 20.0)               # > Zwift 15 s
+        panel._tick()
+        win._update()
+        assert ctrl.state.ui_snapshot.read() == (2, None, None)
+        assert win._lbl_power.text() == "– – –"
+        assert win._lbl_hr.text() == "– – –"
+
+    def test_back_to_auto_resumes_simulation(self, harness):
+        win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        ctrl.set_manual_mode(True)
+        ctrl.set_manual_zone(0)
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 0
+        _menu_acts(win)["Auto"].trigger()
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        assert panel.lbl_mode.text() == "AUTO"
+
+    def test_manual_zone_change_counts_as_fan_tx(self, harness):
+        _win, ctrl, panel = harness
+        self._manual_slider_mode(panel, 250)
+        ctrl.set_manual_mode(True)
+        before = ctrl.ble_fan.last_sent_time
+        time.sleep(0.01)
+        ctrl.set_manual_zone(1)
+        panel._tick()
+        assert ctrl.ble_fan.last_sent_time > before
+
+
+# ─────────── szenzorsor FAIL = forrásonkénti dropout timeout ───────────
+
+def _row(win, src):
+    return {
+        DataSource.BLE: win._lbl_ble_sens,
+        DataSource.ANTPLUS: win._lbl_ant,
+        DataSource.ZWIFTUDP: win._lbl_zwift_udp,
+    }[src]
+
+
+def _handler(ctrl, src):
+    return {
+        DataSource.BLE: ctrl._ble_sensor_handler,
+        DataSource.ANTPLUS: ctrl._antplus_handler,
+        DataSource.ZWIFTUDP: ctrl._zwift_udp,
+    }[src]
+
+
+class TestSensorRowUsesDropoutTimeout:
+    @pytest.mark.parametrize("src, default_timeout", [
+        (DataSource.BLE, 5.0),
+        (DataSource.ANTPLUS, 5.0),
+        (DataSource.ZWIFTUDP, 15.0),
+    ])
+    def test_default_boundary_per_source(self, hud, src, default_timeout):
+        win, ctrl = hud
+        ds = ctrl.settings["datasource"]
+        ds.power_source = ds.hr_source = src
+        h = _handler(ctrl, src)
+        for age, expected in ((default_timeout - 0.5, "P:OK  HR:OK"),
+                              (default_timeout + 0.5, "P:FAIL  HR:FAIL")):
+            now = time.monotonic()
+            h.power_lastdata = h.hr_lastdata = now - age
+            win._update()
+            assert _row(win, src).text() == expected, (src, age)
+
+    def test_follows_settings_value(self, hud):
+        """A settings.json-ban átírt timeout érvényes (pl. Zwift 7 s)."""
+        win, ctrl = hud
+        ds = ctrl.settings["datasource"]
+        ds.zwiftUDP_dropout_timeout = 7
+        now = time.monotonic()
+        ctrl._zwift_udp.power_lastdata = now - 6.5
+        ctrl._zwift_udp.hr_lastdata = now - 7.5
+        win._update()
+        assert win._lbl_zwift_udp.text() == "P:OK  HR:FAIL"
+
+    def test_mixed_sources_use_their_own_timeout(self, hud):
+        """Power ANT+ (5 s), pulzus Zwift (15 s) – 8 s-os csendnél."""
+        win, ctrl = hud
+        ds = ctrl.settings["datasource"]
+        ds.power_source = DataSource.ANTPLUS
+        ds.hr_source = DataSource.ZWIFTUDP
+        now = time.monotonic()
+        ctrl._antplus_handler.power_lastdata = now - 8
+        ctrl._zwift_udp.hr_lastdata = now - 8
+        win._update()
+        assert win._lbl_ant.text() == "P:FAIL  HR:--"
+        assert win._lbl_zwift_udp.text() == "P:--  HR:OK"
+
+    def test_hr_disabled_shows_not_selected_instead_of_fail(self, hud):
+        """heart_rate_zones.enabled=false → nincs HR vétel → HR:-- (nem FAIL)."""
+        win, ctrl = hud
+        ctrl.settings["heart_rate_zones"].enabled = False
+        now = time.monotonic()
+        ctrl._zwift_udp.power_lastdata = now
+        ctrl._zwift_udp.hr_lastdata = 0.0
+        win._update()
+        assert win._lbl_zwift_udp.text() == "P:OK  HR:--"
+        assert win._lbl_zwift_udp._hud_color == theme.LCARS_CYAN
+
+    @pytest.mark.parametrize("src", [
+        DataSource.BLE, DataSource.ANTPLUS, DataSource.ZWIFTUDP])
+    def test_value_and_fail_switch_together(self, hud, src):
+        """Valódi dropout checkerrel: a „– – –” és a FAIL egy ütemben vált.
+
+        A checker másodpercenként fut, ezért a határ előtt 1,5 s-mal még
+        mindkettő él, utána 0,5 s-mal mindkettő elhalt.
+        """
+        import asyncio
+
+        from smart_fan_controller.config.loader import _resolve_buffer_settings
+        from smart_fan_controller.core import (
+            CooldownController,
+            HRAverager,
+            PowerAverager,
+        )
+        from smart_fan_controller.processors import dropout_checker_task
+
+        win, ctrl = hud
+        s = ctrl.settings
+        s["datasource"].power_source = s["datasource"].hr_source = src
+        s["heart_rate_zones"].zone_mode = ZoneMode.HIGHER_WINS
+        p_to = _resolve_buffer_settings(s, "power")["dropout_timeout"]
+        h_to = _resolve_buffer_settings(s, "hr")["dropout_timeout"]
+        h = _handler(ctrl, src)
+
+        def run_checker():
+            async def go():
+                t = asyncio.create_task(dropout_checker_task(
+                    ctrl.state, asyncio.Queue(maxsize=1), s,
+                    PowerAverager(1, 1, 4), HRAverager(1, 1, 4),
+                    p_to, h_to, ZoneMode.HIGHER_WINS, CooldownController(0)))
+                await asyncio.sleep(1.1)
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            asyncio.run(go())
+
+        for age, alive in ((p_to - 1.5 - 1.1, True), (p_to + 0.5, False)):
+            st = ctrl.state
+            now = time.monotonic()
+            st.current_zone = 0
+            st.current_avg_power, st.current_avg_hr = 200.0, 150.0
+            st.last_power_time = st.last_hr_time = now - age
+            h.power_lastdata = h.hr_lastdata = now - age
+            st.ui_snapshot.update(0, 200.0, 150.0)
+            run_checker()
+            win._update()
+            row = _row(win, src).text()
+            if alive:
+                assert row == "P:OK  HR:OK"
+                assert win._lbl_power.text() == "200 W"
+            else:
+                assert row == "P:FAIL  HR:FAIL"
+                assert win._lbl_power.text() == "– – –"
+                assert win._lbl_hr.text() == "– – –"
+
+
+class TestHudTestHarnessDropoutTiming:
+    """A szimulátorban is egyszerre vált a szám és a FAIL, mint élesben."""
+
+    @pytest.mark.parametrize("src, timeout", [
+        (DataSource.ANTPLUS, 5.0), (DataSource.ZWIFTUDP, 15.0)])
+    def test_value_and_row_switch_together(self, harness, src, timeout):
+        win, ctrl, panel = harness
+        idx = next(i for i in range(panel.cmb_power_src.count())
+                   if panel.cmb_power_src.itemData(i) == src)
+        panel.cmb_power_src.setCurrentIndex(idx)
+        panel.cmb_hr_src.setCurrentIndex(idx)
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(250)
+        panel._tick()
+        panel.chk_power_signal.setChecked(False)
+        panel.chk_hr_signal.setChecked(False)
+        row = _row(win, src)
+
+        _age_harness(panel, ctrl, timeout - 0.5)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "250 W"
+        assert row.text() == "P:OK  HR:OK"
+
+        _age_harness(panel, ctrl, 1.0)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "– – –"
+        assert row.text() == "P:FAIL  HR:FAIL"
+
+    def test_signal_back_shows_value_immediately(self, harness):
+        win, ctrl, panel = harness
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(250)
+        panel._tick()
+        panel.chk_power_signal.setChecked(False)
+        _age_harness(panel, ctrl, 30.0)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "– – –"
+        panel.chk_power_signal.setChecked(True)
+        panel._tick()
+        win._update()
+        assert win._lbl_power.text() == "250 W"
+        assert win._lbl_zwift_udp.text() == "P:OK  HR:OK"
+
+
+class TestHudTestHarnessFanHold:
+    def test_full_dropout_keeps_zone_then_releases(self, harness):
+        from smart_fan_controller.processors.processors import (
+            FAN_HOLD_ON_DROPOUT_S,
+        )
+        win, ctrl, panel = harness
+        panel.chk_auto.setChecked(False)
+        panel.sld_power.setValue(250)
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 3
+        panel.chk_power_signal.setChecked(False)
+        panel.chk_hr_signal.setChecked(False)
+        _age_harness(panel, ctrl, 20.0)              # > 15 s dropout
+        panel._hold_since -= 20.0
+        panel._tick()
+        win._update()
+        assert ctrl.state.ui_snapshot.read() == (3, None, None)
+        assert win._lbl_zone.text() == theme.ZONE_NAMES[3]
+        panel._hold_since -= FAN_HOLD_ON_DROPOUT_S
+        panel._tick()
+        assert ctrl.state.ui_snapshot.read()[0] == 0   # biztonsági leállás

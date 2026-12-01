@@ -22,7 +22,8 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt, QTimer, QPoint, QSize, QRectF, QMetaObject
 from PySide6.QtGui import (
-    QFont, QFontDatabase, QMouseEvent, QPainter, QPainterPath, QPalette,
+    QAction, QActionGroup, QFont, QFontDatabase, QMouseEvent, QPainter,
+    QPainterPath, QPalette,
 )
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QHBoxLayout, QVBoxLayout, QLayout,
@@ -33,7 +34,8 @@ from smart_fan_controller.config import (
     DataSource, ZoneMode, get_effective_zone_mode,
 )
 from smart_fan_controller.config.loader import (
-    HudConfig, DatasourceConfig, save_hud_settings_only,
+    HudConfig, DatasourceConfig, _resolve_buffer_settings,
+    save_hud_settings_only,
 )
 from smart_fan_controller.ui import theme
 from smart_fan_controller.ui.sound import LCARSSoundManager
@@ -107,7 +109,7 @@ class HUDWindow(QWidget):
         "_lbl_ant": "P:FAIL  HR:FAIL",
         "_lbl_zwift_udp": "P:FAIL  HR:FAIL",
         "_lbl_last_sent": "8888s AGO",
-        "_lbl_cool": "INACTIVE",
+        "_lbl_cool": "INACTIVE",  # also covers "MANUAL"
         "_alpha_value": "100%",
     }
 
@@ -174,10 +176,10 @@ class HUDWindow(QWidget):
                 "Windows-on olvasható (hud.close_at_zwiftapp_exe hatástalan)."
             )
 
-        # "Live data" window for BLE/ANT sensors. Deliberately generous:
-        # bike meters may go quiet while coasting / at 0 W – they should
-        # not flash FAIL all the time.
-        self._SENSOR_STALE_S: float = 10.0
+        # "Live data" window of the sensor rows: the same per-source
+        # dropout timeout (BLE_/ANT_/zwiftUDP_dropout_timeout) after which
+        # the processors clear the W/BPM value – so the row turns FAIL
+        # when the number turns "– – –", see _sensor_timeouts().
 
         # ───────── WINDOW SETUP ─────────
         self.setWindowTitle("LCARS Fan HUD")
@@ -771,15 +773,30 @@ class HUDWindow(QWidget):
     # ────────── CONTEXT MENU ──────────
 
     def _show_menu(self, pos: "QPoint") -> None:
+        self._build_menu().exec(self.mapToGlobal(pos))
+
+    def _build_menu(self) -> QMenu:
+        """Build the context menu (separate from exec() so it is testable)."""
         menu_ss = (
             f"QMenu {{ background-color: #001828; color: {self.LCARS_CYAN}; "
             f"font-family: '{self._font_family}'; font-size: 10pt; }}"
             f"QMenu::item:selected {{ background-color: {self.LCARS_BLUE}; "
             f"color: white; }}"
+            # Disabled items (Zona0–3 in Auto mode) must look inactive –
+            # the fixed QMenu color would otherwise paint them like the
+            # enabled ones
+            f"QMenu::item:disabled {{ color: {self.TEXT_DIM}; "
+            f"background-color: transparent; }}"
+            f"QMenu::separator {{ height: 1px; background: {self.LCARS_CYAN_DIM}; "
+            f"margin: 3px 6px; }}"
         )
         menu = QMenu(self)
         menu.setStyleSheet(menu_ss)
         menu.addAction("Bezárás", self.close)
+
+        # ─── FAN MODE: Auto / Manual + manual zone selection ───
+        menu.addSeparator()
+        self._add_fan_mode_actions(menu)
 
         menu.addSeparator()
         menu.addAction("Opacity: 50%", lambda: self._set_alpha_from_menu(50))
@@ -801,8 +818,49 @@ class HUDWindow(QWidget):
             vol_menu.addAction(
                 f"{pct}%{marker}", lambda _v=v: self._set_sound_volume(_v)
             )
+        return menu
 
-        menu.exec(self.mapToGlobal(pos))
+    def _add_fan_mode_actions(self, menu: QMenu) -> None:
+        """Auto/Manual radio pair and the Zona 0–3 radio group.
+
+        The zone buttons are enabled only in manual mode, and exactly one
+        of them is checked: the zone the fan is currently on.
+        """
+        running = self._ctrl.state is not None
+        manual = bool(getattr(self._ctrl, "manual_mode", False))
+
+        mode_group = QActionGroup(menu)
+        mode_group.setExclusive(True)
+        act_auto = QAction("Auto", menu, checkable=True)
+        act_manual = QAction("Manual", menu, checkable=True)
+        for act in (act_auto, act_manual):
+            act.setEnabled(running)
+            mode_group.addAction(act)
+            menu.addAction(act)
+        act_auto.setChecked(not manual)
+        act_manual.setChecked(manual)
+        act_auto.triggered.connect(lambda: self._set_fan_mode(False))
+        act_manual.triggered.connect(lambda: self._set_fan_mode(True))
+
+        current_zone = None
+        if running:
+            current_zone, _, _ = self._ctrl.state.ui_snapshot.read()
+        zone_group = QActionGroup(menu)
+        zone_group.setExclusive(True)
+        for z in range(4):
+            act = QAction(f"Zona{z}", menu, checkable=True)
+            act.setEnabled(running and manual)
+            act.setChecked(manual and current_zone == z)
+            act.triggered.connect(lambda _c=False, _z=z: self._set_manual_zone(_z))
+            zone_group.addAction(act)
+            menu.addAction(act)
+
+    def _set_fan_mode(self, manual: bool) -> None:
+        if manual != bool(getattr(self._ctrl, "manual_mode", False)):
+            self._ctrl.set_manual_mode(manual)
+
+    def _set_manual_zone(self, zone: int) -> None:
+        self._ctrl.set_manual_zone(zone)
 
     def _toggle_sound(self) -> None:
         """Toggle sound effects and persist to settings.json."""
@@ -873,14 +931,30 @@ class HUDWindow(QWidget):
         """Backwards-compatible alias for :func:`theme.lighten`."""
         return theme.lighten(color_hex, factor)
 
+    @staticmethod
+    def _sensor_timeouts(settings: dict[str, Any]) -> tuple[float, float]:
+        """Per-role dropout timeouts (power, HR) of the configured sources.
+
+        The very values the dropout checker clears the displayed averages
+        with – a sensor row only shows a metric of its own source, so the
+        role timeout is that source's timeout.
+        """
+        return (
+            float(_resolve_buffer_settings(settings, "power")["dropout_timeout"]),
+            float(_resolve_buffer_settings(settings, "hr")["dropout_timeout"]),
+        )
+
     def _update_sensor_row(self, lbl: "QLabel", handler: Any, use_power: bool,
-                           use_hr: bool, flash_white: bool, now: float) -> bool:
+                           use_hr: bool, flash_white: bool, now: float,
+                           timeouts: tuple[float, float]) -> bool:
         """Update one sensor status row in the shared ``P:..  HR:..`` format.
 
         Works for the BLE, ANT+ and Zwift UDP handlers alike – all of them
         expose ``power_lastdata`` / ``hr_lastdata`` monotonic timestamps.
         A metric is OK when it is selected and its data is fresh; ``--``
         when not selected; FAIL (blinking red) when selected but stale.
+        Fresh means younger than the source's dropout timeout
+        (``timeouts`` = (power, HR), see _sensor_timeouts).
 
         Returns True when every selected metric is alive (used by the
         callers to trigger the reconnect/dropout sounds).
@@ -888,12 +962,12 @@ class HUDWindow(QWidget):
         power_ok = (
             use_power
             and (handler.power_lastdata > 0)
-            and (now - handler.power_lastdata < self._SENSOR_STALE_S)
+            and (now - handler.power_lastdata < timeouts[0])
         )
         hr_ok = (
             use_hr
             and (handler.hr_lastdata > 0)
-            and (now - handler.hr_lastdata < self._SENSOR_STALE_S)
+            and (now - handler.hr_lastdata < timeouts[1])
         )
         p_s = "OK" if power_ok else ("--" if not use_power else "FAIL")
         h_s = "OK" if hr_ok else ("--" if not use_hr else "FAIL")
@@ -1046,10 +1120,16 @@ class HUDWindow(QWidget):
 
             # ── Sensor status rows (shared helper, per-source sounds) ──
             ds: DatasourceConfig = settings["datasource"]
+            timeouts = self._sensor_timeouts(settings)
+            # With heart_rate_zones.enabled false the controller starts no
+            # HR reception at all (BLE HR handler, ANT+ HR channel and the
+            # Zwift HR branch are all gated on it), so the HR metric is
+            # "not selected" (--), not a permanent FAIL
+            hr_on = bool(settings["heart_rate_zones"].enabled)
 
             # BLE sensors
             power_ble = ds.power_source == DataSource.BLE
-            hr_ble = ds.hr_source == DataSource.BLE
+            hr_ble = hr_on and ds.hr_source == DataSource.BLE
             flash_white = (_ft + 1) % 4 < 2      # BLE SEN. phase
             if not power_ble and not hr_ble:
                 self._update_label(self._lbl_ble_sens, "– – –", self.TEXT_DIM)
@@ -1060,17 +1140,18 @@ class HUDWindow(QWidget):
                 else:
                     self._update_sensor_row(
                         self._lbl_ble_sens, ble, power_ble, hr_ble,
-                        flash_white, now,
+                        flash_white, now, timeouts,
                     )
 
             # ANT+
             power_ant = ds.power_source == DataSource.ANTPLUS
-            hr_ant = ds.hr_source == DataSource.ANTPLUS
+            hr_ant = hr_on and ds.hr_source == DataSource.ANTPLUS
             ant = getattr(self._ctrl, "_antplus_handler", None)
             flash_white = (_ft + 2) % 4 < 2      # ANT+ phase
             if (power_ant or hr_ant) and ant is not None:
                 alive = self._update_sensor_row(
                     self._lbl_ant, ant, power_ant, hr_ant, flash_white, now,
+                    timeouts,
                 )
                 # ANT+ sound effect on status transitions
                 ant_status = "OK" if alive else "FAIL"
@@ -1086,12 +1167,12 @@ class HUDWindow(QWidget):
             # Zwift UDP
             zwift = getattr(self._ctrl, "_zwift_udp", None)
             power_zwift = ds.power_source == DataSource.ZWIFTUDP
-            hr_zwift = ds.hr_source == DataSource.ZWIFTUDP
+            hr_zwift = hr_on and ds.hr_source == DataSource.ZWIFTUDP
             flash_white = (_ft + 3) % 4 < 2      # ZWIFT phase
             if (power_zwift or hr_zwift) and zwift is not None:
                 alive = self._update_sensor_row(
                     self._lbl_zwift_udp, zwift, power_zwift, hr_zwift,
-                    flash_white, now,
+                    flash_white, now, timeouts,
                 )
                 # Zwift sound effect – all selected metrics alive is
                 # RECEIVING; losing any of them is NO SIGNAL
@@ -1120,7 +1201,11 @@ class HUDWindow(QWidget):
 
             # Cooldown – the snapshot is reused by the tile update below
             cd_active = False
-            if cool is not None:
+            manual = bool(getattr(self._ctrl, "manual_mode", False))
+            if manual:
+                # Manual mode has no cooldown – the row shows the mode
+                self._update_label(self._lbl_cool, "MANUAL", self.LCARS_MAGENTA)
+            elif cool is not None:
                 cd_active, remaining = cool.snapshot()
                 if cd_active:
                     self._update_label(

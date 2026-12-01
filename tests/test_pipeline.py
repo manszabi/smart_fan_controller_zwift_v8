@@ -1,7 +1,7 @@
 """Async adatsík tesztek – processzorok, Zwift UDP fogadó, protobuf dekóder.
 
 A teljes láncot valódi komponensekkel hajtja végig (hardver és hálózati
-függőség nélkül): power minta → zóna parancs → dropout → LEVEL:0.
+függőség nélkül): power minta → zóna parancs → dropout (tartás) → LEVEL:0.
 Az aszinkron forgatókönyveket ``asyncio.run()`` hajtja (a projekt nem
 használ pytest-asyncio-t – konzisztensen a TestBleFanReconnect mintájával).
 """
@@ -53,8 +53,10 @@ def _pipeline_settings() -> dict:
 class _Pipeline:
     """A power → zóna adatsík összeállítása (context manager taskokkal)."""
 
-    def __init__(self, settings: dict) -> None:
+    def __init__(self, settings: dict, hold_timeout: float | None = None) -> None:
         self.settings = settings
+        # None = the production fan hold (30 min)
+        self.hold_kw = {} if hold_timeout is None else {"hold_timeout": hold_timeout}
         self.raw_power: asyncio.Queue = asyncio.Queue(maxsize=100)
         self.zone_cmd: asyncio.Queue = asyncio.Queue(maxsize=1)
         self.zone_event = asyncio.Event()
@@ -75,7 +77,8 @@ class _Pipeline:
             asyncio.create_task(dropout_checker_task(
                 self.state, self.zone_cmd, self.settings,
                 avg, HRAverager(1, 1, 4),
-                1.0, 1.0, ZoneMode.POWER_ONLY, self.cooldown)),
+                1.0, 1.0, ZoneMode.POWER_ONLY, self.cooldown,
+                **self.hold_kw)),
         ]
         return self
 
@@ -115,17 +118,46 @@ class TestAsyncPipeline:
 
         asyncio.run(scenario())
 
-    def test_dropout_sends_level_zero(self):
-        """Elapadó adat → a dropout checker LEVEL:0-t küld és nullázza a snapshotot."""
+    def test_dropout_holds_fan_and_clears_display(self):
+        """Elapadó adat → a ventilátor marad, a kijelzés „– – –” (30 perces tartás)."""
         async def scenario():
             async with _Pipeline(_pipeline_settings()) as p:
                 await p.raw_power.put(215.0)
                 assert await asyncio.wait_for(p.zone_cmd.get(), timeout=3) == 3
-                # Nincs több adat → 1s-es dropout timeout után LEVEL:0
+                # Nincs több adat → 1 s-os dropout után sem megy ki LEVEL:0
+                await asyncio.sleep(2.5)
+                assert p.zone_cmd.empty()
+                assert p.state.current_zone == 3
+                assert p.state.ui_snapshot.read() == (3, None, None)
+
+        asyncio.run(scenario())
+
+    def test_dropout_sends_level_zero_after_hold_timeout(self):
+        """A tartási idő (itt 2 s) leteltével LEVEL:0 – a biztonsági háló."""
+        async def scenario():
+            async with _Pipeline(_pipeline_settings(), hold_timeout=2.0) as p:
+                await p.raw_power.put(215.0)
+                assert await asyncio.wait_for(p.zone_cmd.get(), timeout=3) == 3
+                t0 = time.monotonic()
                 zone = await asyncio.wait_for(p.zone_cmd.get(), timeout=5)
                 assert zone == 0
-                z, avg_p, _ = p.state.ui_snapshot.read()
-                assert z == 0 and avg_p is None
+                assert time.monotonic() - t0 >= 1.5
+                assert p.state.ui_snapshot.read() == (0, None, None)
+
+        asyncio.run(scenario())
+
+    def test_returning_data_takes_over_during_hold(self):
+        """Tartás közben visszatérő adat azonnal vezérel."""
+        async def scenario():
+            async with _Pipeline(_pipeline_settings()) as p:
+                await p.raw_power.put(215.0)
+                assert await asyncio.wait_for(p.zone_cmd.get(), timeout=3) == 3
+                await asyncio.sleep(2.0)            # kiesés, tartás 3-on
+                assert p.zone_cmd.empty()
+                for _ in range(3):                  # visszajön, 100 W → Z1
+                    await p.raw_power.put(100.0)
+                    await asyncio.sleep(0.02)
+                assert await asyncio.wait_for(p.zone_cmd.get(), timeout=3) == 1
 
         asyncio.run(scenario())
 

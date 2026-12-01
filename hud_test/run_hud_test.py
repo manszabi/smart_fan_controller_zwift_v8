@@ -14,6 +14,9 @@ The control panel can adjust:
   - BLE fan enable and connection state (DISABLED/OFFLINE/ONLINE)
   - ZPO IMM / ZHR IMM tiles, cooldown simulation
 
+Auto/Manual mode and the Zona0–Zona3 buttons live in the HUD's own
+right-click menu, exactly as in production; the panel only shows the mode.
+
 Run from the project root (or anywhere):
     python hud_test/run_hud_test.py
 """
@@ -39,7 +42,9 @@ from smart_fan_controller.config.schemas import (
     DataSource, ZoneMode, DatasourceConfig, GlobalSettingsConfig,
     HeartRateZonesConfig, HudConfig, PowerZonesConfig,
 )
+from smart_fan_controller.config.loader import _resolve_buffer_settings
 from smart_fan_controller.core.state import ControllerState
+from smart_fan_controller.processors.processors import FAN_HOLD_ON_DROPOUT_S
 from smart_fan_controller.core.zones import (
     apply_zone_mode, calculate_hr_zones, calculate_power_zones,
     zone_for_hr, zone_for_power,
@@ -110,7 +115,9 @@ class FakeController:
 
     Contains only the members the HUD actually reads: settings,
     settings_file, state, ble_fan, cooldown_ctrl, plus the
-    _ble_sensor_handler / _antplus_handler / _zwift_udp handlers.
+    _ble_sensor_handler / _antplus_handler / _zwift_udp handlers, and the
+    manual mode API of the context menu (manual_mode, set_manual_mode,
+    set_manual_zone).
     """
 
     def __init__(self) -> None:
@@ -141,6 +148,33 @@ class FakeController:
     def is_process_running(name: str) -> bool:
         return False
 
+    # Manual mode (HUD context menu) – applied synchronously here, with
+    # the same rules as FanController: entering keeps the current zone,
+    # every mode/zone change resets the cooldown (manual has none)
+    @property
+    def manual_mode(self) -> bool:
+        return self.state.manual_mode
+
+    def set_manual_mode(self, enabled: bool) -> bool:
+        if enabled == self.state.manual_mode:
+            return True
+        if enabled:
+            zone, power, hr = self.state.ui_snapshot.read()
+            self.state.current_zone = zone or 0
+            self.state.ui_snapshot.update(zone or 0, power, hr)
+        self.state.manual_mode = enabled
+        self.cooldown_ctrl.stop()
+        return True
+
+    def set_manual_zone(self, zone: int) -> bool:
+        if not self.state.manual_mode or zone not in (0, 1, 2, 3):
+            return False
+        _, power, hr = self.state.ui_snapshot.read()
+        self.state.current_zone = zone
+        self.state.ui_snapshot.update(zone, power, hr)
+        self.cooldown_ctrl.stop()
+        return True
+
 
 # ============================================================
 # SIMULATION + CONTROL PANEL
@@ -156,6 +190,14 @@ class HudTestPanel(QWidget):
         self._fan = ctrl.ble_fan or FakeBleFan()
         self._t0 = time.monotonic()
         self._prev_zone: int | None = None
+        # Last live value + its time per metric: after the signal is cut
+        # the value stays on the HUD until the source's dropout timeout,
+        # exactly like in production (the sensor row turns FAIL then too)
+        self._held: dict[str, tuple[float, float]] = {}
+        # Fan hold on a full dropout (production: FAN_HOLD_ON_DROPOUT_S):
+        # last decided zone and the time of the last decision
+        self._hold_zone: int | None = None
+        self._hold_since: float = 0.0
 
         self.setWindowTitle("HUD teszt vezérlő")
         self.setMinimumWidth(320)
@@ -228,6 +270,16 @@ class HudTestPanel(QWidget):
         f_misc.addRow(self.chk_cooldown)
         root.addWidget(g_misc)
 
+        # ── Fan mode (read-only – switched from the HUD right-click menu) ──
+        g_mode = QGroupBox("Ventilátor mód")
+        f_mode = QFormLayout(g_mode)
+        self.lbl_mode = QLabel("AUTO")
+        f_mode.addRow("Mód:", self.lbl_mode)
+        mode_hint = QLabel("Váltás: HUD jobb klikk → Auto / Manual, Zona0–Zona3")
+        mode_hint.setStyleSheet("color: #667788; font-size: 9pt;")
+        f_mode.addRow(mode_hint)
+        root.addWidget(g_mode)
+
         hint = QLabel(
             "A HUD az éles smart_fan_controller.ui.window.HUDWindow –\n"
             "minden HUD módosítás automatikusan itt is megjelenik."
@@ -282,6 +334,22 @@ class HudTestPanel(QWidget):
         else:
             self._ctrl.cooldown_ctrl.stop()
 
+    def _live_or_held(self, role: str, value: float, ok: bool,
+                      now: float) -> float | None:
+        """Live value, or the last one until the dropout timeout expires."""
+        if ok:
+            self._held[role] = (value, now)
+            return value
+        held = self._held.get(role)
+        if held is None:
+            return None
+        timeout = _resolve_buffer_settings(
+            self._ctrl.settings, role)["dropout_timeout"]
+        if now - held[1] >= timeout:
+            del self._held[role]
+            return None
+        return held[0]
+
     # ────────── Simulation step ──────────
 
     def _tick(self) -> None:
@@ -302,6 +370,19 @@ class HudTestPanel(QWidget):
         pz: PowerZonesConfig = ctrl.settings["power_zones"]  # type: ignore[assignment]
         pz.zero_power_immediate = self.chk_zero_pwr.isChecked()
         hz.zero_hr_immediate = self.chk_zero_hr.isChecked()
+
+        # 1b) Fan mode – manual has no cooldown: the checkbox follows the
+        #     reset done by set_manual_mode/zone and is locked meanwhile
+        manual = ctrl.state.manual_mode
+        if manual:
+            if self.chk_cooldown.isChecked():
+                self.chk_cooldown.blockSignals(True)
+                self.chk_cooldown.setChecked(False)
+                self.chk_cooldown.blockSignals(False)
+            self.lbl_mode.setText(f"MANUAL – Zona{ctrl.state.current_zone}")
+        else:
+            self.lbl_mode.setText("AUTO")
+        self.chk_cooldown.setEnabled(not manual)
 
         # 2) BLE fan state
         if self.chk_fan_enabled.isChecked():
@@ -330,6 +411,8 @@ class HudTestPanel(QWidget):
 
         power_ok = self.chk_power_signal.isChecked()
         hr_ok = self.chk_hr_signal.isChecked()
+        power_val = self._live_or_held("power", power, power_ok, now)
+        hr_val = self._live_or_held("hr", hr, hr_ok, now)
 
         # 4) "Live data" handler timestamps for the selected source
         if power_ok:
@@ -358,15 +441,28 @@ class HudTestPanel(QWidget):
         h_zones = calculate_hr_zones(
             hz.max_hr, hz.resting_hr, hz.z1_max_percent, hz.z2_max_percent
         )
-        power_zone = zone_for_power(power, p_zones) if power_ok else None
-        hr_zone = zone_for_hr(int(hr), h_zones) if hr_ok else None
+        power_zone = zone_for_power(power_val, p_zones) if power_val is not None else None
+        hr_zone = zone_for_hr(int(hr_val), h_zones) if hr_val is not None else None
         zone = apply_zone_mode(power_zone, hr_zone, hz.zone_mode)
+        if zone is not None:
+            self._hold_zone, self._hold_since = zone, now
+        elif self._hold_zone is not None:
+            # Full dropout: the fan stays on its last level, then the
+            # safety stop (LEVEL:0) after FAN_HOLD_ON_DROPOUT_S (30 min)
+            if now - self._hold_since < FAN_HOLD_ON_DROPOUT_S:
+                zone = self._hold_zone
+            else:
+                zone = 0
+        if ctrl.state.manual_mode:
+            # Manual mode (HUD context menu): the hand-picked zone stays,
+            # exactly like in the real zone controller
+            zone = ctrl.state.current_zone
 
         # 6) Snapshot update – the HUD reads from here
         ctrl.state.ui_snapshot.update(
             zone,
-            power if power_ok else None,
-            hr if hr_ok else None,
+            power_val,
+            hr_val,
         )
 
         # 7) "Send a command" to the fan on zone change (LAST TX / sound)

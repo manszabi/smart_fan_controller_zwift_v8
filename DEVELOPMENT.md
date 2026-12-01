@@ -60,6 +60,7 @@ A készlet felépítése:
 |---|---|
 | `tests/test_core.py` | Domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE fan reconnect forgatókönyvek |
 | `tests/test_pipeline.py` | A teljes async adatsík (minta → zóna parancs → dropout), UDP fogadó, protobuf dekóder, backoff |
+| `tests/test_manual_mode.py` | Manuális mód (Auto/Manual, kézi zóna, végponttól végpontig) és a kiesett forrás egységes kijelzés-törlése |
 | `tests/test_hud_ui.py` | HUD UI tesztek – **csak valódi PySide6-tal** futnak (offscreen Qt platformmal); nélküle 1 skip |
 | `tests/conftest.py` | Stub modulok (PySide6/bleak/openant/pywinauto) a headless futtatáshoz |
 

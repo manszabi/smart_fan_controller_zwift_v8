@@ -80,7 +80,8 @@
 │  │  │                       │                                  │    │   │
 │  │  │  ┌────────────────────┴───────────────────────┐          │    │   │
 │  │  │  │         DropoutChecker                     │          │    │   │
-│  │  │  │  Nincs adat > timeout → Z0 + atlag reset   │          │    │   │
+│  │  │  │  Nincs adat > timeout → kijelzes torles,   │          │    │   │
+│  │  │  │  ventilator marad; 30 perc csend → Z0      │          │    │   │
 │  │  │  └────────────────────┬───────────────────────┘          │    │   │
 │  │  └───────────────────────┼──────────────────────────────────┘    │   │
 │  │                          │                                       │   │
@@ -138,7 +139,7 @@ Szenzor/Zwift → Bemeneti kezelo → nyers queue → Feldolgozo → Atlagolo �
 3. **Zona szamitas**: Teljesitmeny/Pulzus lekepezes 0-3 zonara FTP/max pulzus alapjan
 4. **Zona mod**: Teljesitmeny + pulzus zonakat kombinalja (`csak_teljesitmeny`, `csak_pulzus`, `magasabb_nyer`)
 5. **Cooldown**: Zona FEL = azonnali, Zona LE = konfiguralhato kesleltetes adaptiv logikaval
-6. **Dropout**: Nincs adat N masodpercig → Z0 kenyszerites, atlagolok reset
+6. **Dropout**: Nincs adat N masodpercig (`*_dropout_timeout`) → a kiesett forras kijelzett erteke torlodik (forrasonkent, minden modban); a ventilator az utolso fokozaton MARAD, a visszatero adat azonnal vezerel. Ha 30 percig (`FAN_HOLD_ON_DROPOUT_S`) nem jon donto adat → Z0 (biztonsagi leallas). Program bezarasa / Zwift kilepes elotte is leallitja.
 7. **Kimenet**: `LEVEL:N` kuldes BLE-n keresztul az ESP32-nek
 8. **Megjelenit**: HUD elo adatokat mutat 500ms-enkent hangeffektekkel
 

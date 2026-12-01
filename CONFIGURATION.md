@@ -241,6 +241,21 @@ Tartományok forrásonként: `buffer_seconds` 1–60, `minimum_samples` 1–600,
 `buffer_rate_hz` 1–60, `dropout_timeout` 1–300 (azonosak a globális
 fallback mezőkével).
 
+**A `*_dropout_timeout` a HUD-ot is vezérli.** Ennyi csend után a forrás
+kijelzett watt/pulzus értéke „– – –” lesz, és ugyanekkor a forrás
+szenzorsora (BLE SEN. / ANT+ SEN. / ZWIFT) FAIL-t villog – a kettő együtt
+vált (a kiesés-figyelő másodperces ütemezése miatt legfeljebb ~1 s
+eltéréssel).
+
+**A ventilátor kiesésnél nem áll le.** Auto módban a ventilátor az utolsó
+fokozaton marad, és amint az adat visszajön, az vezérel tovább. Ha 30 percig
+egyáltalán nem érkezik döntő adat (`power_only`: watt, `hr_only`: pulzus,
+`higher_wins`: egyik sem), biztonsági okból `LEVEL:0` megy ki. Ez fix érték,
+nem állítható. `higher_wins` módban egyetlen forrás kiesésekor a megmaradt
+forrás dönt tovább. A program bezárása és – `hud.close_at_zwiftapp_exe`
+mellett (Windows) – a Zwiftből kilépés továbbra is azonnal leállítja a
+ventilátort.
+
 **Az átlagolási ablak időalapú.** A `buffer_seconds` valós másodperceket
 jelent: egy minta akkor esik ki, ha ennél régebbi – függetlenül attól,
 milyen sűrűn érkezik az adat. A `buffer_rate_hz` csak a puffer
@@ -300,7 +315,7 @@ Ha egy forrás a vártnál is lassabb, a program mindig megtartja az
 
 Ha `power_source` vagy `hr_source` értéke `"zwiftudp"`, a program automatikusan elindítja a Zwift API polling segédprocesszt (`python -m smart_fan_controller.zwift_api`, illetve frozen exe esetén `zwift_api_polling.exe`). A segédprocessz Zwift HTTPS API OAuth2 lekérdezéssel szerzi meg az adatokat (Zwift fiókhoz bejelentkezés szükséges), majd JSON formátumban (power, heartrate, cadence, speed_kmh) továbbítja azokat a `zwift_udp_host:zwift_udp_port` címre.
 
-Ha a segédprocessz nem küld adatot, a szokásos dropout logika (ventilátor leállítása) lép életbe.
+Ha a segédprocessz nem küld adatot, a szokásos dropout logika lép életbe (a kijelzés „– – –”, a ventilátor 30 percig marad az utolsó fokozaton, utána leáll).
 
 #### Zwift API polling beállításai (`zwift_api` szekció)
 

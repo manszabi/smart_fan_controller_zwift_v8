@@ -14,6 +14,59 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ## [Unreleased]
 
+### Hozzáadva
+
+- **Manuális ventilátor-vezérlés a HUD jobb klikk menüjéből**: új *Auto* /
+  *Manual* kapcsoló és *Zona0*–*Zona3* gombok. A zóna-gombok csak Manual
+  módban aktívak, mindig pontosan egy van kijelölve (az aktuális fokozat);
+  kiválasztáskor a zóna azonnal kimegy a ventilátornak. Manual módban nincs
+  automatikus zónadöntés, nincs cooldown, és a dropout sem nullázza a zónát –
+  a watt/HR kijelzés viszont él tovább (kieső forrás értéke törlődik). A
+  COOLDOWN sor ilyenkor `MANUAL`-t mutat. Auto-ra visszaváltva a vezérlés
+  azonnal az aktuális adatokból dönt. Kilépéskor / Zwift bezárásakor a
+  leállítás változatlan (`LEVEL:0`, `ROLLER:0`). Beállítás nem kell hozzá, a
+  mód nem perzisztens (indításkor mindig Auto). Az ESP32 firmware változatlan.
+
+### Javítva
+
+- **Beragadt watt/pulzus érték a HUD-on Auto módban** (`processors.py`): a
+  kiesett forrás kijelzett értéke eddig csak akkor törlődött, ha a dropout
+  checker a futó ventilátort leállította. 0-s zónánál (pl. megállás után
+  bezárt Zwift), illetve `higher_wins` módban egyetlen forrás kiesésekor a
+  régi szám a kijelzőn maradt. A törlés mostantól forrásonként, módtól és
+  zónától függetlenül történik (`_clear_stale_display`) – Auto és Manual
+  módban egységesen. A ventilátor vezérlése nem változik.
+- **A HUD szenzorsor és a kijelzett érték eltérő időben jelezte a kiesést**
+  (`ui/window.py`): a sor fix 10 s után váltott FAIL-ra, a W/BPM viszont a
+  forrás `*_dropout_timeout` ideje után törlődött (alapból BLE/ANT+ 5 s,
+  Zwift 15 s) – BLE/ANT+-nál „– – –” mellett OK, Zwiftnél FAIL mellett még
+  régi szám látszott. A sor mostantól ugyanazt a forrásonkénti timeoutot
+  használja, így a kettő együtt vált. Mellékhatás: a FAIL és az ANT+ kiesés
+  hangja BLE/ANT+-nál 5 s után, a Zwift „no signal” hangja 15 s után szól.
+- **Örökös „HR:FAIL” kikapcsolt pulzusnál** (`ui/window.py`): ha
+  `heart_rate_zones.enabled` hamis, a vezérlő nem indít pulzus-vételt, a
+  HUD sor mégis várta a pulzust (az alapértelmezett `hr_source: zwiftudp`
+  mellett a ZWIFT sor folyamatosan villogott). Mostantól `HR:--`.
+- **hud_test**: jelvesztéskor a szám a kiesési időig kint marad, és a sorral
+  együtt vált – mint élesben (eddig azonnal eltűnt).
+
+### Változott
+
+- **Adatkiesésnél a ventilátor nem áll le azonnal** (`processors.py`): Auto
+  módban a döntő adat kiesésekor (`*_dropout_timeout` után) a ventilátor az
+  utolsó fokozaton marad, a visszatérő adat azonnal átveszi a vezérlést. Csak
+  30 perc teljes csend után megy ki `LEVEL:0` (`FAN_HOLD_ON_DROPOUT_S`, fix
+  biztonsági háló). `higher_wins`: egy forrás kiesésekor a másik dönt (mint
+  eddig); mindkettő kiesésekor tartás, a 30 perc a frissebb forrás utolsó
+  adatától számít. A kijelzés változatlan („– – –” + FAIL). Program bezárása
+  és Zwift kilépés továbbra is azonnal leállítja a ventilátort. A `hud_test`
+  szimulátor is így viselkedik. A tartás kezdetén a futó cooldown törlődik
+  (különben lejárva, feldolgozatlanul „0s”-on ragadt volna a HUD-on); a
+  visszatérő alacsonyabb zóna a tartott fokozatról új cooldownt indít.
+- **Dokumentáció**: `manual.odt` (jobb klikk menü: Auto/Manual, Zona0–3;
+  COOLDOWN sor `MANUAL`) és `mukodes.odt` (kiesés-figyelés: tartás, 30 perc)
+  az új viselkedéshez igazítva.
+
 ### Javítva (negyedik átvilágítási kör)
 
 - **Leállításkor elmaradhatott a ventilátor kikapcsolása** (`app.py`): a

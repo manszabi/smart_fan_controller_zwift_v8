@@ -28,6 +28,9 @@ class ControllerState:
         current_avg_hr: The latest averaged HR (bpm).
         last_power_time: Arrival time of the last power data (monotonic).
         last_hr_time: Arrival time of the last HR data (monotonic), or None.
+        manual_mode: True while the user drives the fan zone by hand from the
+            HUD context menu – the zone controller and the dropout checker
+            leave current_zone alone, no cooldown is applied.
         lock: asyncio.Lock against concurrent modification.
         ui_snapshot: UISnapshot for thread-safe PySide6 UI updates.
     """
@@ -40,12 +43,14 @@ class ControllerState:
         self.current_avg_hr: float | None = None
         self.last_power_time: float | None = None
         self.last_hr_time: float | None = None
+        self.manual_mode: bool = False
         self.lock = asyncio.Lock()
         self.ui_snapshot = UISnapshot()
 
     def __repr__(self) -> str:
         return (
             f"ControllerState(zone={self.current_zone}, "
+            f"manual={self.manual_mode}, "
             f"power_zone={self.current_power_zone}, hr_zone={self.current_hr_zone}, "
             f"avg_power={self.current_avg_power}, avg_hr={self.current_avg_hr})"
         )

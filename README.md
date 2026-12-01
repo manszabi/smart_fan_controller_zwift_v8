@@ -33,6 +33,7 @@ A program valós időben fogadja a teljesítmény (watt) és szívfrekvencia (bp
 - **Zwift auto-launch:** automatikusan elindítja a Zwift-et ha nem fut (ZwiftLauncher.exe + "Let's Go" gomb – pywinauto)
 - **HUD:** Star Trek LCARS stílusú lebegő ablak (PySide6 / Qt6) – valós idejű zóna, watt, HR kijelzés
 - **LCARS hangeffektek:** tricorder indítás/leállás, zónaváltás, szenzor események – hangerő és ki/be a jobb klikk menüből
+- **Manuális mód:** a HUD jobb klikk menüjében Auto/Manual váltás; Manual módban a Zona0–Zona3 gombokkal közvetlenül választható a ventilátor fokozata (nincs cooldown, a watt/HR kijelzés tovább működik, beállítás nem kell hozzá)
 - **Zwift exit figyelés:** ZwiftApp.exe kilépésekor automatikusan leáll (beállítható)
 - **Headless mód:** PySide6 nélkül is fut (pl. Raspberry Pi terminálban)
 
@@ -202,7 +203,7 @@ main()
 │   ├── PowerProcessor       – raw_power_queue → átlag → zóna → zone_event
 │   ├── HRProcessor          – raw_hr_queue → átlag → zóna → zone_event
 │   ├── ZoneController       – zone_event → cooldown → zone_queue
-│   └── DropoutChecker       – timeout → Z0
+│   └── DropoutChecker       – timeout → kijelzés „– – –”, ventilátor marad; 30 perc csend → Z0
 ├── ANTPlus-Thread* (daemon)
 │   ├── openant Node.start() – blokkoló ANT+ loop
 │   └── ANTPlus-Watchdog     – USB disconnect detektálás
@@ -285,4 +286,4 @@ pip install pytest
 pytest tests/
 ```
 
-A készlet 384 tesztet tartalmaz: tiszta domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE reconnect forgatókönyvek, valamint a teljes async adatsík (power minta → zóna parancs → dropout) és a Zwift protobuf dekóder.
+A készlet 481 tesztet tartalmaz: tiszta domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE reconnect forgatókönyvek, valamint a teljes async adatsík (power minta → zóna parancs → dropout) és a Zwift protobuf dekóder.

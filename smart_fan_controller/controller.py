@@ -46,6 +46,7 @@ from smart_fan_controller.handlers import (
     BLEPowerInputHandler,
     ZwiftUDPInputHandler,
     _ANTPLUS_AVAILABLE,
+    send_zone,
 )
 from smart_fan_controller.procwatch import process_running
 from smart_fan_controller.processors import (
@@ -105,6 +106,10 @@ class FanController:
         self._zwift_udp: ZwiftUDPInputHandler | None = None
         self._state: ControllerState | None = None
         self._cooldown_ctrl: CooldownController | None = None
+        # Fan command queue and zone recalculation event – kept for the
+        # manual mode (HUD context menu), see set_manual_mode()
+        self._zone_cmd_queue: asyncio.Queue[int] | None = None
+        self._zone_event: asyncio.Event | None = None
         self._ble_sensor_handler: BLECombinedSensor | None = None
         # The event loop running under run() – stop() is called from another
         # thread (Qt main thread / signal handler), and Task.cancel() is not
@@ -129,6 +134,86 @@ class FanController:
     def cooldown_ctrl(self) -> CooldownController | None:
         """Cooldown controller (None before run() has started)."""
         return self._cooldown_ctrl
+
+    # ────────── MANUAL MODE (HUD context menu) ──────────
+
+    @property
+    def manual_mode(self) -> bool:
+        """True while the fan zone is set by hand from the HUD."""
+        state = self._state
+        return state is not None and state.manual_mode
+
+    def set_manual_mode(self, enabled: bool) -> bool:
+        """Switch between automatic and manual fan control (thread-safe).
+
+        Entering manual mode keeps the zone the fan is currently on as the
+        selected one (0 when there was no decision yet). Leaving it hands
+        the control back to the automatic zone logic immediately.
+
+        Returns False when the controller is not running yet.
+        """
+        return self._schedule_manual(enabled, None)
+
+    def set_manual_zone(self, zone: int) -> bool:
+        """Put the fan on ``zone`` (0–3) – only takes effect in manual mode.
+
+        Thread-safe; called from the Qt main thread. Returns False when the
+        request was not scheduled (not running, not manual, bad zone).
+        """
+        if zone not in (0, 1, 2, 3) or not self.manual_mode:
+            return False
+        return self._schedule_manual(True, zone)
+
+    def _schedule_manual(self, manual: bool, zone: int | None) -> bool:
+        loop = self._loop
+        if loop is None or not loop.is_running() or self._state is None:
+            return False
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._apply_manual(manual, zone), loop
+            )
+        except RuntimeError as exc:  # loop closed meanwhile
+            logger.debug(f"Manuális mód ütemezési hiba: {exc}")
+            return False
+        return True
+
+    async def _apply_manual(self, manual: bool, zone: int | None) -> None:
+        """Apply a mode / zone change on the asyncio loop."""
+        state = self._state
+        queue = self._zone_cmd_queue
+        if state is None or queue is None or not self._running:
+            return
+        send: int | None = None
+        async with state.lock:
+            if manual:
+                if zone is None:
+                    if state.manual_mode:
+                        return
+                    zone = state.current_zone or 0
+                    user_logger.info(f"🖐 Manuális mód BE (zóna: {zone})")
+                elif not state.manual_mode:
+                    return  # left manual mode in the meantime
+                state.manual_mode = True
+                if self._cooldown_ctrl is not None:
+                    self._cooldown_ctrl.reset()
+                state.current_zone = zone
+                state.ui_snapshot.update(
+                    zone, state.current_avg_power, state.current_avg_hr,
+                )
+                send = zone
+            else:
+                if not state.manual_mode:
+                    return
+                state.manual_mode = False
+                if self._cooldown_ctrl is not None:
+                    self._cooldown_ctrl.reset()
+                user_logger.info("🤖 Automatikus mód BE")
+        if send is not None:
+            await send_zone(send, queue)
+            user_logger.info(f"→ Zóna elküldve (manuális): LEVEL:{send}")
+        elif self._zone_event is not None:
+            # Let the zone controller decide from the current data at once
+            self._zone_event.set()
 
     def __repr__(self) -> str:
         ds: DatasourceConfig = self.settings["datasource"]
@@ -602,6 +687,8 @@ class FanController:
         raw_hr_queue: asyncio.Queue[float] = asyncio.Queue(maxsize=100)
         zone_cmd_queue: asyncio.Queue[int] = asyncio.Queue(maxsize=1)
         zone_event = asyncio.Event()
+        self._zone_cmd_queue = zone_cmd_queue
+        self._zone_event = zone_event
 
         state = ControllerState()
         self._state = state
