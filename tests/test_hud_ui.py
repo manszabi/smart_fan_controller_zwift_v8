@@ -1092,6 +1092,7 @@ class TestContextMenuScale:
         pt1, size1 = self._menu_metrics(win)
         win._set_scale(2.0)
         pt2, size2 = self._menu_metrics(win)
+        assert pt1 == 10
         assert pt2 == 20
         assert size2.width() > size1.width() * 1.5
         assert size2.height() > size1.height() * 1.5
