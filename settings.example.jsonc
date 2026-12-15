@@ -198,13 +198,14 @@
   // adatokat. A broadcast cél a datasource szekcióból jön – itt nincs duplikálva.
   "zwift_api": {
     // Zwift fiók bejelentkezési adatok (a regisztrációkor megadott e-mail és jelszó).
-    // FIGYELEM: a jelszó titkosítatlanul (plaintext) tárolódik ebben a fájlban.
-    // Biztonságosabb alternatíva: ZWIFT_USERNAME / ZWIFT_PASSWORD környezeti változók,
-    // amelyek elsőbbséget élveznek az itteni értékekkel szemben.
+    // A jelszó csak az első sikeres bejelentkezésig marad ebben a fájlban: utána a
+    // program átteszi a Windows Hitelesítőadat-kezelőbe, és a mezőt kiüríti.
+    // Jelszóváltozáskor írd ide az újat. A ZWIFT_USERNAME / ZWIFT_PASSWORD
+    // környezeti változók elsőbbséget élveznek az itteni értékekkel szemben.
     "username": "",
     "password": "",
 
-    // Lekérdezési gyakoriság másodpercben (1.0–60.0). Ajánlott: 3.0–5.0.
+    // Lekérdezési gyakoriság másodpercben (3.0–60.0). Ajánlott: 3.0–5.0.
     // Alacsonyabb érték = gyakoribb frissítés, de nagyobb API terhelés.
     "poll_interval": 3.0,
 

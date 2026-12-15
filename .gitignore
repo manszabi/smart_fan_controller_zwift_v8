@@ -210,12 +210,14 @@ __marimo__/
 # Smart Fan Controller – projekt-specifikus
 # ============================================================
 # Felhasznaloi konfiguracio: a program a settings.default.json-bol hozza letre,
-# es a "zwift_api" szekcioban PLAINTEXT Zwift jelszot tartalmazhat – soha ne
+# es a "zwift_api" szekcioban (az elso bejelentkezesig) PLAINTEXT Zwift jelszot tartalmazhat – soha ne
 # kerüljön a repóba. (A verziokovetett sablonok: settings.example.json/.jsonc.)
 settings.json
 # A loader.py szintaxishibas settings.json eseten ide menti a felhasznalo
 # kezi szerkeszteseit (szinten tartalmazhat jelszot).
 settings.json.incorrect
+# Felbeszakadt mentes atmeneti fajlja (szinten tartalmazhat jelszot)
+settings.json.*.tmp
 
 # Generalt log fajlok (a *.log mar fent ignoralt, itt csak egyertelmusites):
 smart_fan_controller.log

@@ -125,6 +125,7 @@ zwift_a = Analysis(
         # Egyik sem a core csomagban van, így az alfolyamat nem húzza be a
         # teljes domain-réteget (zónák, átlagolás, cooldown, …).
         'smart_fan_controller.procwatch',
+        'smart_fan_controller.credstore',
         'smart_fan_controller.earlylog',
     ],
     hookspath=[],

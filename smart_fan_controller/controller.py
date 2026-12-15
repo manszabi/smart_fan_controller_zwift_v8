@@ -48,6 +48,8 @@ from smart_fan_controller.handlers import (
     _ANTPLUS_AVAILABLE,
     send_zone,
 )
+from smart_fan_controller.credstore import read_password
+from smart_fan_controller.procjob import kill_with_parent
 from smart_fan_controller.procwatch import process_running
 from smart_fan_controller.processors import (
     _guarded_task,
@@ -562,6 +564,9 @@ class FanController:
                 popen_kwargs["close_fds"] = True
 
             self._zwift_proc = subprocess.Popen(cmd, **popen_kwargs)
+            # stop() does not run on a crash / Task Manager kill: Windows ends
+            # the helper then, instead of leaving it polling on its own
+            kill_with_parent(self._zwift_proc)
             logger.info(f"{script_name} elindítva (PID: {self._zwift_proc.pid})")
 
         except FileNotFoundError as exc:
@@ -808,13 +813,18 @@ class FanController:
             # data, and its error in a separate window / background easily
             # escapes the user's attention. The subprocess itself exits cleanly.
             zcfg = s.get("zwift_api")
-            has_cfg_cred = bool(getattr(zcfg, "username", "") and getattr(zcfg, "password", ""))
-            has_env_cred = bool(os.environ.get("ZWIFT_USERNAME") and os.environ.get("ZWIFT_PASSWORD"))
-            if not has_cfg_cred and not has_env_cred:
+            username = os.environ.get("ZWIFT_USERNAME") or getattr(zcfg, "username", "")
+            has_password = bool(
+                os.environ.get("ZWIFT_PASSWORD")
+                or getattr(zcfg, "password", "")
+                or read_password(username)
+            )
+            if not username or not has_password:
                 user_logger.warning(
                     "⚠ Zwift API: nincs megadva username/password a settings.json "
-                    "'zwift_api' szekciójában (és nincs ZWIFT_USERNAME/ZWIFT_PASSWORD "
-                    "környezeti változó sem) – a Zwift adatlekérés nem fog elindulni."
+                    "'zwift_api' szekciójában (és nincs mentett jelszó vagy "
+                    "ZWIFT_USERNAME/ZWIFT_PASSWORD környezeti változó sem) – "
+                    "a Zwift adatlekérés nem fog elindulni."
                 )
 
             # Start the Zwift API polling subprocess

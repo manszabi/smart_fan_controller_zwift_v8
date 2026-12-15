@@ -17,14 +17,18 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import difflib
+import glob
 import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from .schemas import (
     DEFAULT_SETTINGS,
@@ -39,6 +43,8 @@ from .schemas import (
     ZwiftApiConfig,
 )
 
+_T = TypeVar("_T")
+
 # User-facing messages go through the logger named "user"; see schemas.py.
 user_logger = logging.getLogger("user")
 
@@ -48,10 +54,74 @@ _KNOWN_SECTIONS = frozenset((
     "ble_fan", "ble", "datasource", "hud", "zwift_api",
 ))
 
+# Field names accepted in each section (for the mistyped key warning)
+_SECTION_FIELDS: dict[str, frozenset[str]] = {
+    name: frozenset(f.name for f in dataclasses.fields(cls))
+    for name, cls in (
+        ("global_settings", GlobalSettingsConfig),
+        ("power_zones", PowerZonesConfig),
+        ("heart_rate_zones", HeartRateZonesConfig),
+        ("ble_fan", BleConfig),
+        ("ble", BleConfig),
+        ("datasource", DatasourceConfig),
+        ("hud", HudConfig),
+        ("zwift_api", ZwiftApiConfig),
+    )
+}
+_SECTION_FIELDS["hud"] |= {"close_at_zwiftapp.exe"}  # legacy name
+
 
 # ============================================================
 # SETTINGS LOADING
 # ============================================================
+
+
+def _read_json(path: str) -> Any:
+    """Read a JSON file, waiting out a short lock on it (Windows).
+
+    While another process replaces the file (HUD save in the main app,
+    credential save in the helper process) opening it fails with a
+    PermissionError for a moment.
+    """
+    # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
+    def read() -> Any:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return json.load(f)
+
+    return _retry_locked(read)
+
+
+def _warn_unknown_keys(section: str, raw: dict[str, Any]) -> None:
+    """Report mistyped field names – they would be ignored silently."""
+    known = _SECTION_FIELDS[section]
+    by_lower = {k.lower(): k for k in known}
+    for key in raw:
+        if key in known or key.startswith(("_", "//")):  # "_comment" style notes
+            continue
+        match = difflib.get_close_matches(key.lower(), by_lower, n=1)
+        hint = f" Erre gondoltál: '{by_lower[match[0]]}'?" if match else ""
+        user_logger.warning(
+            f"⚠ Ismeretlen kulcs a '{section}' szekcióban: '{key}' – "
+            f"figyelmen kívül hagyva.{hint}"
+        )
+
+
+def _remove_stale_temp_files(settings_path: str) -> None:
+    """Delete the temp files of saves that were interrupted by a kill.
+
+    They may contain the plaintext Zwift password. Only files older than a
+    minute: a fresh one may belong to a save running in the other process.
+    """
+    pattern = re.compile(re.escape(os.path.basename(settings_path)) + r"\.\d+\.\d+\.tmp")
+    for path in glob.glob(glob.escape(settings_path) + ".*.tmp"):
+        try:
+            if (
+                pattern.fullmatch(os.path.basename(path))
+                and time.time() - os.path.getmtime(path) > 60
+            ):
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def load_settings(settings_file: str = "settings.json") -> dict[str, Any]:
@@ -77,11 +147,10 @@ def load_settings(settings_file: str = "settings.json") -> dict[str, Any]:
 
     # No settings.json but settings.default.json exists → copy it
     _ensure_default_settings_file(settings_file)
+    _remove_stale_temp_files(settings_file)
 
     try:
-        # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
-        with open(settings_file, "r", encoding="utf-8-sig") as f:
-            loaded = json.load(f)
+        loaded = _read_json(settings_file)
     except FileNotFoundError:
         user_logger.warning(
             f"⚠ '{settings_file}' nem található, alapértelmezett beállítások használata."
@@ -102,7 +171,9 @@ def load_settings(settings_file: str = "settings.json") -> dict[str, Any]:
             )
         user_logger.warning(msg)
         return settings
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # JSONDecodeError, or a file json refuses for its size (a number with
+        # thousands of digits, endless nesting).
         # Syntax error: the file is unreadable → full defaults. Before any
         # save the broken file is set aside as '.incorrect' so the manual
         # edits (made unreadable by a small typo) are not lost when the
@@ -154,6 +225,8 @@ def load_settings(settings_file: str = "settings.json") -> dict[str, Any]:
                 f"{type(loaded[name]).__name__}) – a teljes szekció figyelmen "
                 f"kívül hagyva, az alapértelmezett értékek maradnak."
             )
+        else:
+            _warn_unknown_keys(name, loaded[name])
 
     # --- Load the sections via the dataclass from_dict() methods ---
     if isinstance(loaded.get("global_settings"), dict):
@@ -264,7 +337,9 @@ def _ensure_default_settings_file(settings_path: str) -> None:
     for default_path in default_candidates:
         if os.path.exists(default_path) and os.path.abspath(default_path) != os.path.abspath(settings_path):
             try:
-                shutil.copy2(default_path, settings_path)
+                # Content only: a read-only template must not make a
+                # read-only settings.json
+                shutil.copyfile(default_path, settings_path)
                 user_logger.info(
                     f"✓ '{default_path}' → '{settings_path}' másolva. "
                     f"Szerkeszd ezt a fájlt az igényeidnek megfelelően."
@@ -295,7 +370,7 @@ def _backup_incorrect_settings(settings_path: str) -> str | None:
     """
     backup_path = settings_path + ".incorrect"
     try:
-        shutil.copy2(settings_path, backup_path)
+        shutil.copyfile(settings_path, backup_path)
         return backup_path
     except OSError as exc:
         user_logger.warning(
@@ -310,22 +385,29 @@ def _backup_incorrect_settings(settings_path: str) -> str | None:
 _tmp_counter = itertools.count()
 
 
-def _replace_with_retry(src: str, dst: str, attempts: int = 10) -> None:
+def _replace_with_retry(src: str, dst: str) -> None:
     """``os.replace`` that waits out a short lock on the files (Windows).
 
     Windows refuses the rename while another process has either file open –
     antivirus and the search indexer open every freshly written file for a
-    moment, which made an occasional settings save fail. Gives up after
-    about half a second (e.g. a read-only file).
+    moment, which made an occasional settings save fail.
+    """
+    _retry_locked(lambda: os.replace(src, dst))
+
+
+def _retry_locked(action: Callable[[], _T], attempts: int = 10) -> _T:
+    """Run *action*, repeating it while Windows reports a locked file.
+
+    Gives up after about half a second (e.g. a read-only file).
     """
     for remaining in range(attempts - 1, -1, -1):
         try:
-            os.replace(src, dst)
-            return
+            return action()
         except PermissionError:
             if sys.platform != "win32" or not remaining:
                 raise
             time.sleep(0.05)
+    raise AssertionError("unreachable")
 
 
 def _write_json_atomic(path: str, data: dict[str, Any]) -> None:
@@ -389,24 +471,23 @@ def _fsync_directory(dir_path: str) -> None:
 def save_zwift_api_credentials(settings_file: str, username: str, password: str) -> bool:
     """Update only the username/password fields of the "zwift_api" section.
 
-    Used by the zwift_api helper process when it prompted for the
-    credentials interactively (the other fields – poll_interval,
+    Used by the zwift_api helper process after a successful login: with an
+    empty password once it is in the Windows Credential Manager, with the
+    real one only where that store is unavailable (the other fields – poll_interval,
     separate_window – and the other sections are left untouched). The
     "zwift_api" section is created when it does not exist yet.
 
     Args:
         settings_file: Path of the settings.json file.
         username: The Zwift username to save.
-        password: The Zwift password to save (careful: plaintext).
+        password: The Zwift password to save (careful: plaintext), or "".
 
     Returns:
         True on success, False on error.
     """
     try:
-        # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
-        with open(settings_file, "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        data = _read_json(settings_file)
+    except (ValueError, RecursionError, OSError) as exc:
         user_logger.warning(f"⚠ Zwift API adatok mentési hiba (olvasás): {exc}")
         return False
 
@@ -422,7 +503,7 @@ def save_zwift_api_credentials(settings_file: str, username: str, password: str)
     try:
         _write_json_atomic(settings_file, data)
         return True
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: not encodable text
         user_logger.warning(f"⚠ Zwift API adatok mentési hiba (írás): {exc}")
         return False
 
@@ -447,10 +528,8 @@ def save_hud_settings_only(settings_file: str, hud_config: HudConfig) -> bool:
         return False
 
     try:
-        # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
-        with open(settings_file, "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        data = _read_json(settings_file)
+    except (ValueError, RecursionError, OSError) as exc:
         user_logger.warning(f"⚠ HUD beállítások mentési hiba (olvasás): {exc}")
         return False
 
@@ -470,7 +549,7 @@ def save_hud_settings_only(settings_file: str, hud_config: HudConfig) -> bool:
     try:
         _write_json_atomic(settings_file, data)
         return True
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: not encodable text
         user_logger.warning(f"⚠ HUD beállítások mentési hiba (írás): {exc}")
         return False
 

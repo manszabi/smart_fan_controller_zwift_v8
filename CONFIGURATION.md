@@ -324,13 +324,21 @@ A segédprocessz a fő `settings.json` **`zwift_api`** szekciójából olvas (ni
 | Mező | Típus | Tartomány | Alapértelmezett | Leírás |
 |------|-------|-----------|-----------------|--------|
 | `username` | string | – | `""` | Zwift felhasználónév / e-mail. |
-| `password` | string | – | `""` | Zwift jelszó (titkosítatlanul mentve!). |
+| `password` | string | – | `""` | Zwift jelszó. Csak az első bejelentkezésig kell ide: utána a program átteszi a Windows Hitelesítőadat-kezelőbe, és innen kitörli (lásd lent). |
 | `poll_interval` | szám | 3.0–60.0 | 3.0 | Lekérdezési intervallum másodpercben. **A Zwift API 3 másodpercnél sűrűbben nem szolgál ki** – kisebb érték csak rate-limit (429) válaszokat eredményezne, ezért a program 3.0-ra korlátoz (a `--poll-interval` CLI kapcsolóra is). |
 | `separate_window` | bool | – | true | Ha `true`, a segédprocessz saját konzol-ablakban fut (Windows: `CREATE_NEW_CONSOLE`); ha `false`, a háttérben. |
 
 **A broadcast cél (UDP host/port) nem itt van**, hanem a `datasource.zwift_udp_host` / `zwift_udp_port` mezőkből jön – így nem duplikálódik. A **loggolást** a fő app `global_settings.logging` / `log_directory` vezérli (egységesen): `logging: false` → nem jön létre `zwift_api_polling.log`; `logging: true` → konzol + rotált log fájl (500 KB, 2 backup) a `log_directory`-ban. A `--debug` CLI kapcsoló DEBUG szintre állítja a részletes diagnosztikai logokat.
 
-**Credential prioritás:** `--username`/`--password` CLI > `ZWIFT_USERNAME`/`ZWIFT_PASSWORD` környezeti változó > `settings.json` `zwift_api` szekció > interaktív bekérés (külön ablak esetén; az eredmény a `settings.json`-ba mentődik).
+**Credential prioritás:** `--username`/`--password` CLI > `ZWIFT_USERNAME`/`ZWIFT_PASSWORD` környezeti változó > `settings.json` `zwift_api` szekció > Windows Hitelesítőadat-kezelő (csak a jelszó) > interaktív bekérés (külön ablak esetén).
+
+**A jelszó tárolása:** sikeres bejelentkezés után a `settings.json`-ban megadott vagy bekért jelszó a Windows Hitelesítőadat-kezelőbe kerül (titkosítva, a Windows-fiókodhoz kötve), a `settings.json` `password` mezője pedig kiürül; a `username` ott marad. Sikertelen bejelentkezésnél semmi sem változik, így az elgépelt jelszó a fájlban javítható.
+
+- **Megváltozott a Zwift jelszavad?** Írd az újat a `password` mezőbe – ez elsőbbséget élvez a tárolttal szemben, és a következő sikeres bejelentkezéskor lecseréli azt.
+- **Törlés:** Vezérlőpult → Hitelesítőadat-kezelő → Windows rendszerbeli hitelesítő adatok → `SmartFanController/Zwift/<felhasználónév>`.
+- **Másik gépen** a jelszót újra meg kell adni; a `settings.json` átmásolása nem viszi magával.
+- A jelszó korábbi másolatait (biztonsági mentés, `settings.json.incorrect`) a program nem törli.
+- Ha a Hitelesítőadat-kezelő nem elérhető (nem Windows rendszer), a jelszó titkosítatlanul a `settings.json`-ban marad.
 
 ### Zwift automatikus indítás
 

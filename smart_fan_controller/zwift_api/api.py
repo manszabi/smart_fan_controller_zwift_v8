@@ -101,7 +101,11 @@ class ZwiftAuth:
             )
             self.login()
 
-    def _store_tokens(self, payload: dict[str, Any]) -> None:
+    def _store_tokens(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"Váratlan Zwift auth válasz ({type(payload).__name__})"
+            )
         token = payload.get("access_token")
         if not token:
             # E.g. a Keycloak error response ({"error": "invalid_grant"}) –
