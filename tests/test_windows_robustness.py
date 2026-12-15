@@ -3,6 +3,7 @@ a Zwift poller életciklusa, PyInstaller erőforrás-mappák."""
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import io
 import json
 import os
@@ -228,8 +229,13 @@ def test_poller_supervisor(tmp_path, monkeypatch, exit_code, zwift_running, rest
 
 def test_frozen_resource_dirs(tmp_path, monkeypatch):
     """PyInstaller 6+: az adatok az _internal/ alatt vannak, nem az exe mellett."""
-    pytest.importorskip("PySide6", exc_type=ImportError)
-    from smart_fan_controller.ui import resources
+    # Fájlból betöltve: a ui csomag importja PySide6-ot igényelne
+    spec = importlib.util.spec_from_file_location(
+        "resources_under_test",
+        os.path.join(REPO, "smart_fan_controller", "ui", "resources.py"),
+    )
+    resources = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(resources)
 
     package = tmp_path / "_internal" / "smart_fan_controller"
     monkeypatch.setattr(sys, "frozen", True, raising=False)
