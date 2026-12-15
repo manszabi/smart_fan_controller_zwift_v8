@@ -765,7 +765,9 @@ class HUDWindow(QWidget):
     # ────────── CONTEXT MENU ──────────
 
     def _show_menu(self, pos: "QPoint") -> None:
-        self._build_menu().exec(self.mapToGlobal(pos))
+        menu = self._build_menu()
+        menu.exec(self.mapToGlobal(pos))
+        menu.deleteLater()  # the HUD is its parent: it would stay until exit
 
     def _build_menu(self) -> QMenu:
         """Build the context menu (separate from exec() so it is testable).

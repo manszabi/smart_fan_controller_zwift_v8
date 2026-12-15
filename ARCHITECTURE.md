@@ -219,6 +219,8 @@ smart_fan_controller/
 ├── app.py               # Belepopont: asyncio event loop + PySide6 HUD osszehangolasa, jelkezeles
 ├── controller.py        # FanController orchestrator (komponensek + eletciklus)
 ├── procwatch.py         # process_running (Toolhelp32, tasklist tartalekkal) – leaf modul
+├── procjob.py           # kill_with_parent: alfolyamat a foprogrammal egyutt all le (Job Object) – leaf modul
+├── credstore.py         # Zwift jelszo a Windows Hitelesitoadat-kezeloben – leaf modul
 ├── earlylog.py          # EarlyLogBuffer: korlatozott korai log-puffer – leaf modul
 │
 ├── config/
@@ -268,7 +270,7 @@ smart_fan_controller/
   hivja, es nehany szimbolumot re-exportal a tesztek/visszafelekompatibilitas miatt.
 - **Tiszta mag**: a `core/` csomag PySide6- es BLE-fuggetlen, igy a domain-logika
   (zonazas, atlagolas, cooldown) izolaltan, fuggosegek nelkul unit-tesztelheto.
-- **Gyokerszintu leaf modulok** (`procwatch.py`, `earlylog.py`): olyan
+- **Gyokerszintu leaf modulok** (`procwatch.py`, `credstore.py`, `earlylog.py`): olyan
   segedeszkozok, amiket a fo app ES a `zwift_api` alfolyamat is hasznal.
   Szandekosan NEM a `core/` alatt vannak: egyreszt egyik sem tiszta
   domain-logika (folyamatlista-olvasas, illetve logging-infrastruktura),

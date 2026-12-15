@@ -113,9 +113,17 @@ def setup_logging(log_directory: str | None = None, logging_enabled: bool = True
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    file_handler = RotatingFileHandler(
-        log_file, maxBytes=500 * 1024, backupCount=2, encoding="utf-8",
-    )
+    file_error: OSError | None = None
+    file_handler: logging.Handler
+    try:
+        file_handler = RotatingFileHandler(
+            log_file, maxBytes=500 * 1024, backupCount=2, encoding="utf-8",
+        )
+    except OSError as exc:
+        # Read-only log file or program directory (Program Files): the fan
+        # control must run without a log file too
+        file_error = exc
+        file_handler = logging.NullHandler()
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(file_fmt)
 
@@ -144,6 +152,12 @@ def setup_logging(log_directory: str | None = None, logging_enabled: bool = True
     ))
     il.addHandler(console_internal)
     il.addHandler(file_handler)
+
+    if file_error is not None:
+        ul.warning(
+            "⚠ A naplófájl nem írható (%s) – a naplózás csak a konzolra megy. "
+            "Írható mappa a 'log_directory' beállítással adható meg.", file_error,
+        )
 
     # Silence noisy third-party libraries
     logging.getLogger("bleak").setLevel(logging.CRITICAL)

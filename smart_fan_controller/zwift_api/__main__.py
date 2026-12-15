@@ -10,7 +10,9 @@ interval and broadcast target from settings.json:
 
 Credential priority: CLI (--username/--password) > environment variables
 (ZWIFT_USERNAME/ZWIFT_PASSWORD) > the settings.json zwift_api section >
-interactive prompt (with a separate window).
+Windows Credential Manager (password) > interactive prompt (with a separate
+window). After a successful login the password moves from settings.json to
+the Credential Manager.
 
 Standalone run: ``python -m smart_fan_controller.zwift_api --settings <path>``
 """
@@ -30,6 +32,7 @@ import requests
 from smart_fan_controller.config import ZwiftApiConfig, load_settings
 from smart_fan_controller.config.loader import save_zwift_api_credentials
 from smart_fan_controller.config.schemas import MIN_ZWIFT_POLL_INTERVAL
+from smart_fan_controller.credstore import read_password, target_name, write_password
 from smart_fan_controller.earlylog import make_console_lossy
 
 from . import logsetup
@@ -128,19 +131,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def resolve_credentials(
     args: argparse.Namespace,
     cfg: ZwiftApiConfig,
-    settings_path: str,
-) -> tuple[str, str]:
-    """Return (username, password) from CLI args, env vars, settings, or prompt.
+) -> tuple[str, str, bool]:
+    """Return (username, password, save) from the first source that has them.
 
     Priority:
       1. CLI args (--username / --password)
       2. Environment variables (ZWIFT_USERNAME / ZWIFT_PASSWORD)
-      3. The settings.json zwift_api section
-      4. Interactive prompt (only with an interactive stdin; result saved)
+      3. The settings.json zwift_api section (a password there is new or
+         changed – it takes precedence over the stored one)
+      4. Password only: the Windows Credential Manager
+      5. Interactive prompt (only with an interactive stdin)
+
+    ``save`` is True when the data came from settings.json or the prompt:
+    main() passes it to store_credentials() once the login has succeeded.
 
     When the data is missing AND stdin is not interactive (e.g. the main
     app launched it with a DEVNULL stdin, or there is no separate console
-    window), it logs a clean error and returns an empty ("", "") pair –
+    window), it logs a clean error and returns empty strings –
     main() understands that and exits without a traceback.
     """
     username = (
@@ -148,13 +155,14 @@ def resolve_credentials(
         or os.environ.get("ZWIFT_USERNAME", "")
         or cfg.username
     )
-    password = (
-        args.password
-        or os.environ.get("ZWIFT_PASSWORD", "")
-        or cfg.password
-    )
+    password = args.password or os.environ.get("ZWIFT_PASSWORD", "")
+    save = False
+    if not password and cfg.password:
+        password = cfg.password
+        save = True
+    if not password:
+        password = read_password(username)
 
-    from_prompt = False
     if not username or not password:
         # Interactive prompt only on a real TTY. The main app launches the
         # subprocess with a DEVNULL stdin, and the separate console window
@@ -167,31 +175,57 @@ def resolve_credentials(
                 "password mezőket, vagy add meg a ZWIFT_USERNAME / ZWIFT_PASSWORD "
                 "környezeti változókat."
             )
-            return "", ""
+            return "", "", False
         try:
             if not username:
                 username = input("Zwift felhasználónév / Username: ").strip()
-                from_prompt = True
+                # Nothing could be looked up without the username
+                password = password or read_password(username)
+                save = True
             if not password:
                 password = getpass.getpass("Zwift jelszó / Password: ")
-                from_prompt = True
+                save = True
         except EOFError:
             log.error(
                 "❌ A bejelentkezési adat bekérése megszakadt (nincs interaktív "
                 "bemenet). Add meg a username/password mezőket a settings.json "
                 "'zwift_api' szekciójában."
             )
-            return "", ""
+            return "", "", False
 
-    if from_prompt:
-        if save_zwift_api_credentials(settings_path, username, password):
-            log.info(f"✅ Bejelentkezési adatok mentve / Credentials saved to {settings_path}")
-            log.warning(
-                f"⚠️  A jelszó titkosítatlanul van mentve! / "
-                f"Password is stored in plaintext in {settings_path}"
+    return username, password, save
+
+
+def store_credentials(
+    settings_path: str, cfg: ZwiftApiConfig, username: str, password: str
+) -> None:
+    """Keep the credentials for the next start, the password encrypted.
+
+    The password goes to the Windows Credential Manager, the plaintext one
+    is cleared from settings.json. Only without the store (other platform,
+    API failure) does settings.json hold the password.
+
+    Call it after a successful login only: a mistyped password must stay
+    visible in settings.json, and must not end up in the store, where it
+    would be picked up at every start.
+    """
+    if write_password(username, password):
+        # A CLI / environment username must not replace the configured one
+        if save_zwift_api_credentials(settings_path, cfg.username or username, ""):
+            log.info(
+                "🔒 A Zwift jelszó a Windows Hitelesítőadat-kezelőbe került, a "
+                "settings.json már nem tartalmazza / Password moved to the "
+                "Windows Credential Manager"
             )
-
-    return username, password
+        return
+    if (cfg.username, cfg.password) == (username, password):
+        return  # already there
+    if save_zwift_api_credentials(settings_path, username, password):
+        log.info(f"✅ Bejelentkezési adatok mentve / Credentials saved to {settings_path}")
+        log.warning(
+            f"⚠️  A jelszó titkosítatlanul van mentve! / "
+            f"Password is stored in plaintext in {settings_path}"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -206,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     # Early logging: logs before the settings load are buffered in memory
     # because the "logging" flag is not known yet (same as the main app).
     logsetup.setup_early_logging()
+    logsetup.forward_shared_loggers()
 
     log.info("=" * 60)
     log.info(f" Zwift API Polling Monitor v{__version__}")
@@ -245,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     broadcast_host = ds.zwift_udp_host
     broadcast_port = ds.zwift_udp_port
 
-    username, password = resolve_credentials(args, cfg, settings_path)
+    username, password, save_login = resolve_credentials(args, cfg)
     if not username or not password:
         # resolve_credentials already logged the cause – clean exit.
         return 1
@@ -256,6 +291,12 @@ def main(argv: list[str] | None = None) -> int:
         _retry_transient(auth.login)
     except requests.exceptions.HTTPError as exc:
         log.error(f"❌ Bejelentkezés sikertelen / Login failed: {exc}")
+        if not save_login and password == read_password(username):
+            log.error(
+                "   A Hitelesítőadat-kezelőben tárolt jelszóval próbáltam "
+                f"({target_name(username)}). Ha megváltozott a Zwift jelszavad, "
+                "írd az újat a settings.json 'zwift_api' → password mezőjébe."
+            )
         auth.close()
         return 1
     except (requests.RequestException, ValueError) as exc:
@@ -266,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
         log.error(f"❌ Bejelentkezési hiba / Login error: {exc}")
         auth.close()
         return 1
+    if save_login:
+        store_credentials(settings_path, cfg, username, password)
 
     client = ZwiftAPIClient(auth, debug=args.debug)
     try:
@@ -277,7 +320,10 @@ def main(argv: list[str] | None = None) -> int:
         auth.close()
         return 1
 
-    rider_id: int = int(profile.get("id", 0))
+    try:
+        rider_id = int(profile["id"])
+    except (KeyError, TypeError, ValueError):  # unexpected answer
+        rider_id = 0
     if not rider_id:
         log.error("❌ Rider ID nem található a profilban / Rider ID not found in profile")
         client.close()

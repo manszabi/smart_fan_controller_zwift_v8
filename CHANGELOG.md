@@ -26,9 +26,33 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
   azonnal az aktuális adatokból dönt. Kilépéskor / Zwift bezárásakor a
   leállítás változatlan (`LEVEL:0`, `ROLLER:0`). Beállítás nem kell hozzá, a
   mód nem perzisztens (indításkor mindig Auto). Az ESP32 firmware változatlan.
+- **A Zwift jelszó a Windows Hitelesítőadat-kezelőbe kerül** (`credstore.py`):
+  eddig titkosítatlanul volt a `settings.json`-ban. Az első sikeres
+  bejelentkezés után a program átteszi, és a fájlból kitörli. Új jelszót
+  továbbra is a `settings.json`-ban lehet megadni; a környezeti változók és a
+  parancssori kapcsolók változatlanul működnek.
 
 ### Javítva
 
+- **A Zwift-lekérdező tovább futott, ha a főprogram összeomlott vagy kilőtték**
+  (`procjob.py`): újraindítás után kettő küldte párhuzamosan az adatokat.
+  Mostantól Windows Job Object köti a főprogramhoz, így a Windows minden
+  esetben leállítja vele együtt. A Zwiftet ez nem érinti.
+- **Elgépelt beállításkulcs**: eddig szó nélkül elveszett (pl. `ftpp`), most
+  figyelmeztetés jön, a legközelebbi helyes névvel együtt.
+- **Nem írható naplófájl vagy programmappa** esetén a főprogram és a
+  Zwift-lekérdező is összeomlott induláskor; most konzolra naplózva fut.
+- **Félbeszakadt mentés átmeneti fájlja** (`settings.json.*.tmp`) ottmaradt,
+  benne a Zwift jelszóval; indításkor törlődik, és a `.gitignore` is kizárja.
+- **A settings.json rövid zárolása olvasáskor** (a másik folyamat épp menti):
+  a mentés elmaradt, indításkor pedig alapértelmezett értékek töltődtek be;
+  most a program kivárja.
+- **Összeomlás szélsőséges settings.json tartalomnál** (több ezer jegyű szám,
+  végtelen beágyazás, nem kódolható karakter) és váratlan Zwift-válasznál.
+- **Jelszó a naplóban**: az idézőjel nélkül, számként megadott jelszó bekerült
+  a figyelmeztetés szövegébe.
+- A Zwift-lekérdező naplójába a beállítás- és mentési hibák is bekerülnek.
+- A HUD jobb klikk menüje minden megnyitáskor a memóriában maradt.
 - **Konzolablak bezárásakor, Ctrl+Break-re és Windows kijelentkezéskor /
   leállításkor a ventilátor tovább forgott** (`app.py`): a Windows ilyenkor
   egyszerűen megöli a folyamatot, `LEVEL:0` nem ment ki, és a ventilátor csak

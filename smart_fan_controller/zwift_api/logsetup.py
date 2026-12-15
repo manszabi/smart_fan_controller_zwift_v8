@@ -28,14 +28,14 @@ _log_dir: str = _base_dir
 _early_mem_handler: EarlyLogBuffer | None = None
 
 
-def _close_and_clear_handlers() -> None:
+def _close_and_clear_handlers(lg: logging.Logger = log) -> None:
     """Detach AND close the logger's handlers.
 
     A plain handlers.clear() would leave the file handlers open: on
     Windows the forgotten open handle would also break the log rotation
     (renaming)."""
-    for h in log.handlers[:]:
-        log.removeHandler(h)
+    for h in lg.handlers[:]:
+        lg.removeHandler(h)
         try:
             h.close()
         except Exception:
@@ -67,6 +67,28 @@ def resolve_log_dir(log_directory: str | None) -> str:
             f"alapértelmezett / default: '{_base_dir}'"
         )
         return _base_dir
+
+
+class _ForwardHandler(logging.Handler):
+    """Passes the records of another logger on to ``log``."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        log.handle(record)
+
+
+def forward_shared_loggers() -> None:
+    """Route the loggers of the shared modules into this process's log.
+
+    The settings loader and credstore log through the main app's loggers.
+    Those have no handler in this process: the messages (invalid setting,
+    failed credential save) never reached zwift_api_polling.log.
+    """
+    for name in ("user", "zwift_fan_controller_new"):
+        lg = logging.getLogger(name)
+        _close_and_clear_handlers(lg)
+        lg.setLevel(logging.INFO)
+        lg.propagate = False
+        lg.addHandler(_ForwardHandler())
 
 
 def setup_early_logging() -> None:
@@ -118,10 +140,18 @@ def setup_logging(
 
     # Rotating file (timestamped)
     _log_dir = resolve_log_dir(log_directory)
-    file_handler = RotatingFileHandler(
-        os.path.join(_log_dir, "zwift_api_polling.log"),
-        maxBytes=500 * 1024, backupCount=2, encoding="utf-8",
-    )
+    try:
+        file_handler = RotatingFileHandler(
+            os.path.join(_log_dir, "zwift_api_polling.log"),
+            maxBytes=500 * 1024, backupCount=2, encoding="utf-8",
+        )
+    except OSError as exc:
+        # Read-only log file or directory: polling must go on without it
+        log.warning(
+            f"⚠️  A naplófájl nem írható, csak a konzolra naplózok / "
+            f"Log file not writable, console only: {exc}"
+        )
+        return
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(logging.Formatter(
         "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S",

@@ -534,7 +534,9 @@ class HudConfig:
             else:
                 user_logger.warning(f"⚠ Érvénytelen 'close_at_zwiftapp.exe' érték: {v!r} (true/false kell)")
         _from_dict_int(raw, kwargs, "opacity", 20, 100)
-        if "window_geometry" in raw and isinstance(raw["window_geometry"], dict):
+        if "window_geometry" in raw and not isinstance(raw["window_geometry"], dict):
+            user_logger.warning("⚠ Érvénytelen 'window_geometry' érték (objektum kell)")
+        elif "window_geometry" in raw:
             geo: dict[str, dict[str, int]] = {}
             for screen_name, rect in raw["window_geometry"].items():
                 # bool excluded (bool is a subclass of int!) and only finite
@@ -650,9 +652,11 @@ class ZwiftApiConfig:
     duplication. Logging is driven by ``global_settings.logging`` /
     ``log_directory``.
 
-    Security warning: the password is stored in plaintext in settings.json.
-    The CLI ``--password`` and the ``ZWIFT_PASSWORD`` environment variable
-    take precedence when safer storage is preferred.
+    ``password`` is only an input field on Windows: after the first
+    successful login the helper process moves it to the Credential Manager
+    (see ``credstore``) and clears it here. On other platforms it stays in
+    settings.json in plaintext. The CLI ``--password`` and the
+    ``ZWIFT_PASSWORD`` environment variable take precedence.
     """
 
     username: str = ""
@@ -671,7 +675,11 @@ class ZwiftApiConfig:
                 if isinstance(v, str):
                     kwargs[key] = v
                 else:
-                    user_logger.warning(f"⚠ Érvénytelen '{key}' érték: {v!r} (string kell)")
+                    # Without the value: it would put the password into the log
+                    user_logger.warning(
+                        f"⚠ Érvénytelen '{key}' érték (idézőjelek közé írt "
+                        f"szöveg kell, nem {type(v).__name__})"
+                    )
         _from_dict_float(
             raw, kwargs, "poll_interval",
             MIN_ZWIFT_POLL_INTERVAL, MAX_ZWIFT_POLL_INTERVAL,

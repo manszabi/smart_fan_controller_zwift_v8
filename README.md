@@ -276,7 +276,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | ANT+: „No backend available" vagy libusb hiba (a program célzott figyelmeztetést is ír) | Az ANT+ stick meghajtója hiányzik. Windows 11: telepíts **WinUSB** meghajtót a stickre (pl. a [Zadig](https://zadig.akeo.ie/) eszközzel), majd húzd ki és dugd vissza. |
 | Minden beállítás váratlanul alapértelmezett | A `settings.json` szintaxis- vagy típushibás. A program a hibás fájlt `settings.json.incorrect` néven félreteszi – javítsd ki (a log megadja a sort/oszlopot), és nevezd vissza. |
 | Egy beállításod „nem érvényesül" | Elgépelt szekció- vagy mezőnév. A program a logban ⚠-tel jelzi az ismeretlen szekciókat és az érvénytelen értékeket. |
-| Zwift login hiba a polling ablakban | A hibaüzenet megadja az okot (pl. „Invalid user credentials" = rossz jelszó). A hitelesítés a `settings.json` `zwift_api` szekciójából vagy a `ZWIFT_USERNAME`/`ZWIFT_PASSWORD` környezeti változókból jön. |
+| Zwift login hiba a polling ablakban | A hibaüzenet megadja az okot (pl. „Invalid user credentials" = rossz jelszó). A hitelesítés a `settings.json` `zwift_api` szekciójából, a Windows Hitelesítőadat-kezelőből vagy a `ZWIFT_USERNAME`/`ZWIFT_PASSWORD` környezeti változókból jön. Ha megváltozott a Zwift jelszavad, írd az újat a `settings.json` `password` mezőjébe. |
 | BLE eszköz lassan csatlakozik | Név alapú keresésnél a program azonnal csatlakozik, amint az eszköz hirdet – ha mégis lassú, az eszköz nincs hatótávon belül vagy nem hirdet. |
 
 ## Tesztek
