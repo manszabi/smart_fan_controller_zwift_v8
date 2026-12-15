@@ -848,6 +848,11 @@ class BLEFanOutputController:
                 ok = await self._reconnect_once()
                 if ok and self._desired_zone is not None:
                     await self._write_level(self._desired_zone)
+                    # A zone requested while that write was in flight was
+                    # only recorded (_send_zone skips when the lock is
+                    # held) – catch up, or the fan stays on the old level.
+                    while self.is_connected and self.last_sent != self._desired_zone:
+                        await self._write_level(self._desired_zone)
 
     async def _write_level(self, zone: int) -> None:
         """Write a LEVEL:N command to the BLE GATT characteristic.

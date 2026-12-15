@@ -22,6 +22,8 @@ import json
 import logging
 import os
 import shutil
+import sys
+import time
 from typing import Any
 
 from .schemas import (
@@ -77,12 +79,28 @@ def load_settings(settings_file: str = "settings.json") -> dict[str, Any]:
     _ensure_default_settings_file(settings_file)
 
     try:
-        with open(settings_file, "r", encoding="utf-8") as f:
+        # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
+        with open(settings_file, "r", encoding="utf-8-sig") as f:
             loaded = json.load(f)
     except FileNotFoundError:
         user_logger.warning(
             f"⚠ '{settings_file}' nem található, alapértelmezett beállítások használata."
         )
+        return settings
+    except UnicodeDecodeError as exc:
+        # Not UTF-8 (saved as ANSI or UTF-16 by an editor): handled like a
+        # syntax error instead of crashing the program at startup.
+        backup = _backup_incorrect_settings(settings_file)
+        msg = (
+            f"⚠ '{settings_file}' nem UTF-8 kódolású: {exc}. "
+            f"Alapértelmezés használata."
+        )
+        if backup:
+            msg += (
+                f" A fájl elmentve ide: '{backup}' – mentsd el UTF-8 "
+                f"kódolással, majd nevezd vissza 'settings.json'-ra."
+            )
+        user_logger.warning(msg)
         return settings
     except json.JSONDecodeError as exc:
         # Syntax error: the file is unreadable → full defaults. Before any
@@ -292,6 +310,24 @@ def _backup_incorrect_settings(settings_path: str) -> str | None:
 _tmp_counter = itertools.count()
 
 
+def _replace_with_retry(src: str, dst: str, attempts: int = 10) -> None:
+    """``os.replace`` that waits out a short lock on the files (Windows).
+
+    Windows refuses the rename while another process has either file open –
+    antivirus and the search indexer open every freshly written file for a
+    moment, which made an occasional settings save fail. Gives up after
+    about half a second (e.g. a read-only file).
+    """
+    for remaining in range(attempts - 1, -1, -1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or not remaining:
+                raise
+            time.sleep(0.05)
+
+
 def _write_json_atomic(path: str, data: dict[str, Any]) -> None:
     """Write JSON atomically: temp file + os.replace (atomic on Windows too).
 
@@ -318,7 +354,7 @@ def _write_json_atomic(path: str, data: dict[str, Any]) -> None:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         _fsync_directory(os.path.dirname(os.path.abspath(path)))
     finally:
         # Leave no stray temp file behind after a failed write
@@ -367,9 +403,10 @@ def save_zwift_api_credentials(settings_file: str, username: str, password: str)
         True on success, False on error.
     """
     try:
-        with open(settings_file, "r", encoding="utf-8") as f:
+        # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
+        with open(settings_file, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         user_logger.warning(f"⚠ Zwift API adatok mentési hiba (olvasás): {exc}")
         return False
 
@@ -410,9 +447,10 @@ def save_hud_settings_only(settings_file: str, hud_config: HudConfig) -> bool:
         return False
 
     try:
-        with open(settings_file, "r", encoding="utf-8") as f:
+        # utf-8-sig: Notepad / PowerShell 5.1 may save the file with a BOM
+        with open(settings_file, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         user_logger.warning(f"⚠ HUD beállítások mentési hiba (olvasás): {exc}")
         return False
 

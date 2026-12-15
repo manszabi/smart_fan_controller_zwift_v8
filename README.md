@@ -267,7 +267,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 
 ## Leállítás
 
-`Ctrl+C` vagy ablak bezárás. A program gondoskodik a tiszta leállításról: BLE disconnect, ANT+ node stop, subprocess terminate. Mindhárom esetben (HUD bezárás, Ctrl+C, ZwiftApp.exe kilépés) tricorder becsukás hang szól a leállás előtt.
+`Ctrl+C` vagy ablak bezárás (a konzolablaké is). A program gondoskodik a tiszta leállításról: BLE disconnect, ANT+ node stop, subprocess terminate. Mindhárom esetben (HUD bezárás, Ctrl+C, ZwiftApp.exe kilépés) tricorder becsukás hang szól a leállás előtt.
 
 ## Hibaelhárítás
 

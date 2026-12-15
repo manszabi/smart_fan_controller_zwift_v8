@@ -91,6 +91,9 @@ class FanController:
     # window; see SHUTDOWN_JOIN_TIMEOUT in app.py.
     SHUTDOWN_FAN_TIMEOUT = 5.0
 
+    # How often the exited polling process is checked for a needed restart
+    ZWIFT_SUPERVISE_INTERVAL = 10.0
+
     def __init__(self, settings_file: str = "settings.json") -> None:
         self.settings_file = settings_file
         self.settings = load_settings(settings_file)
@@ -267,7 +270,10 @@ class FanController:
                             while True:
                                 try:
                                     subkey_name = winreg.EnumKey(key, i)
-                                    i += 1
+                                except OSError:
+                                    break  # no more subkeys
+                                i += 1
+                                try:
                                     with winreg.OpenKey(key, subkey_name) as subkey:
                                         try:
                                             display_name = winreg.QueryValueEx(
@@ -284,12 +290,13 @@ class FanController:
                                         except OSError:
                                             continue
                                         launcher = os.path.join(
-                                            str(install_loc), "ZwiftLauncher.exe"
+                                            str(install_loc).strip(' "'),
+                                            "ZwiftLauncher.exe",
                                         )
                                         if os.path.isfile(launcher):
                                             return launcher
                                 except OSError:
-                                    break
+                                    continue  # unreadable entry → next one
                     except OSError:
                         continue
         except ImportError:
@@ -450,6 +457,8 @@ class FanController:
                     title_re="LET.S GO", control_type="Button"
                 )
                 button.wait("visible", timeout=attempt_interval)  # type: ignore[reportOptionalCall]
+                if self._shutdown_evt.is_set():
+                    return  # closing: do not start Zwift anymore
                 logger.info("'Let's Go' gomb megtalálva, kattintás...")
                 button.click()  # type: ignore[reportOptionalCall]
                 user_logger.info("✅ 'Let's Go' gomb megnyomva, várakozás a Zwift indulására...")
@@ -561,6 +570,31 @@ class FanController:
             logger.error(f"{script_name} indítása sikertelen: {exc}")
         except Exception as exc:
             logger.error(f"Váratlan hiba {script_name} indításakor: {exc}")
+
+    async def _supervise_zwift_subprocess(self, script_name: str) -> None:
+        """Restart the polling process when Zwift is running again.
+
+        The process exits with 0 when ZwiftApp.exe quits or does not start
+        within its grace period. Nothing restarted it, so a Zwift started
+        later never delivered data. Any other exit code (bad credentials,
+        window closed by the user) would only repeat – left alone.
+        """
+        while True:
+            await asyncio.sleep(self.ZWIFT_SUPERVISE_INTERVAL)
+            proc = self._zwift_proc
+            if proc is None or proc.poll() != 0:
+                continue
+            if not self.is_process_running("ZwiftApp.exe"):
+                continue
+            if self._shutdown_evt.is_set():
+                return
+            logger.info("ZwiftApp.exe újra fut – %s újraindítása", script_name)
+            self._start_zwift_subprocess(script_name)
+            # stop() (Qt thread) may have run meanwhile, missing the new process
+            started = self._zwift_proc
+            if self._shutdown_evt.is_set() and started is not None:
+                started.terminate()
+                return
 
     def print_startup_info(self) -> None:
         """Print the startup configuration summary.
@@ -785,6 +819,15 @@ class FanController:
 
             # Start the Zwift API polling subprocess
             self._start_zwift_subprocess("zwift_api_polling")
+            self._tasks.append(
+                asyncio.create_task(
+                    _guarded_task(
+                        self._supervise_zwift_subprocess("zwift_api_polling"),
+                        "ZwiftSupervisor",
+                    ),
+                    name="ZwiftSupervisor",
+                )
+            )
 
             # UDP handler receiving the packets from zwift_api_polling.py
             zwiftudp = ZwiftUDPInputHandler(s, raw_power_queue, raw_hr_queue)

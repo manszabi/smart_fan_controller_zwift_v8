@@ -29,6 +29,43 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ### Javítva
 
+- **Konzolablak bezárásakor, Ctrl+Break-re és Windows kijelentkezéskor /
+  leállításkor a ventilátor tovább forgott** (`app.py`): a Windows ilyenkor
+  egyszerűen megöli a folyamatot, `LEVEL:0` nem ment ki, és a ventilátor csak
+  a firmware 12 perces időkorlátjánál állt le. Mostantól ezekben az esetekben
+  is lefut a leállítás (a Windows kb. 5 másodpercet ad rá).
+- **Elveszett zónaváltás BLE újracsatlakozáskor** (`handlers/_ble.py`): ha az
+  új zóna éppen az újracsatlakozás utáni küldés közben érkezett, nem ment ki,
+  és a ventilátor a régi fokozaton maradt a következő váltásig.
+- **ANT+ wattmérő: gurulásnál nem jött 0 W** (`handlers/_ant.py`): a
+  hajtókar-alapú mérők ilyenkor az utolsó üzenetet ismétlik, amit az openant
+  nem ad tovább. Ha 3 másodpercig nincs új mérési esemény, de a mérő ad,
+  0 W-nak számít.
+- **Mentés BOM-mal vagy ANSI/UTF-16 kódolással** (`config/loader.py`): a
+  BOM-os `settings.json` minden beállítást alapértékre ejtett, a nem UTF-8
+  fájltól a program elindulni sem tudott. A BOM mostantól elfogadott, a többi
+  szintaxishibaként kezelt (`.incorrect` másolat + alapértékek).
+- **Alkalmanként elvesző beállításmentés** (`config/loader.py`): ha a
+  vírusirtó vagy az indexelő épp nyitva tartotta a `settings.json`-t, a mentés
+  hibára futott. Mostantól fél másodpercig újrapróbálja.
+- **Az exe-ben nem volt LCARS betűtípus és hang** (`ui/resources.py`): a
+  PyInstaller 6 az `_internal/` mappába teszi őket, a program viszont az exe
+  mellett kereste. Az exe melletti `smart_fan_controller/fonts` és `sounds`
+  mappa továbbra is használható saját fájlokhoz.
+- **Később indított vagy újraindított Zwiftnél nem jött adat**
+  (`controller.py`, `zwift_api`): a lekérdező alfolyamat 5 perc után, illetve
+  a Zwift kilépésekor leáll; most újraindul, ha a Zwift ismét fut. Induláskor
+  az átmeneti hálózati hibát is újrapróbálja (kb. 4,5 percig), hibás jelszónál
+  továbbra is azonnal kilép.
+- **Zwift Launcher keresése** (`controller.py`): egyetlen olvashatatlan
+  registry-bejegyzés megszakította a keresést. A program bezárása után a
+  „Let's Go” gomb sem lesz már megnyomva.
+- **Emoji átirányított kimeneten** (`earlylog.py`): cp1250-es kimenetnél az
+  ilyen sorok elvesztek.
+- **ESP32 segédeszközök** (a firmware nem változott): a `diag_client.py` és a
+  `fan_stress.py` nem száll el konzol nélkül futtatva; a `serial_monitor.py`
+  nem vált hexára, ha egy ékezetes betű két olvasás közé esik; a zárolás
+  ideje a leírásban is 60 másodperc.
 - **A jobb klikk menü nem nőtt a HUD-dal** (`ui/window.py`): a menü fix
   10 pt-os betűvel épült, így nagyított HUD mellett aprónak hatott. Mostantól
   a HUD skálájával arányosan nő (a hangerő almenüvel együtt); alapméreten és
@@ -64,6 +101,8 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ### Változott
 
+- Törölve a hatástalan `SIO_UDP_CONNRESET` beállítás (`zwift_api/runtime.py`):
+  a Python ezt a kódot nem támogatja, a hívás mindig hibára futott.
 - **Adatkiesésnél a ventilátor nem áll le azonnal** (`processors.py`): Auto
   módban a döntő adat kiesésekor (`*_dropout_timeout` után) a ventilátor az
   utolsó fokozaton marad, a visszatérő adat azonnal átveszi a vezérlést. Csak

@@ -21,8 +21,9 @@ import platform as _platform
 import signal
 import sys
 import threading
+import time
 import warnings
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 # COM init threading model – Qt needs APARTMENTTHREADED (OLE/DnD), and it
@@ -61,6 +62,7 @@ from smart_fan_controller.core import (
     setup_logging,
     user_logger,
 )
+from smart_fan_controller.earlylog import make_console_lossy
 
 __all__ = ["main", "_PYSIDE6_AVAILABLE"]
 
@@ -95,6 +97,48 @@ except ImportError:
 # has already cancelled its tasks by then). Must stay below
 # SHUTDOWN_JOIN_TIMEOUT so the asyncio thread still exits in time.
 CONTROLLER_DRAIN_TIMEOUT = FanController.SHUTDOWN_FAN_TIMEOUT + 1.0
+
+
+# Windows kills the process about 5 s after a console close event, so the
+# fan-stop sequence gets slightly less than that.
+CONSOLE_CLOSE_TIMEOUT = 4.5
+
+# CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT. Ctrl+C and
+# Ctrl+Break are left to the Python signal handlers.
+_CONSOLE_CLOSE_EVENTS = (2, 5, 6)
+
+# The registered ctypes callback – it must never be garbage collected
+_console_handler_ref: Any = None
+
+
+def _install_console_close_handler(on_close: Callable[[], None]) -> bool:
+    """Run *on_close* when the console window is closed (Windows only).
+
+    Closing the window raises no Python signal: the process is simply
+    terminated, without LEVEL:0 – the fan kept running until the firmware
+    safety timeout (12 minutes). Windows calls the handler on its own
+    thread and ends the process once it returns.
+    """
+    global _console_handler_ref
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    def _handler(event: int) -> bool:
+        if event not in _CONSOLE_CLOSE_EVENTS:
+            return False
+        try:
+            on_close()
+        except Exception as exc:
+            logger.error(f"Leállítási hiba konzolbezáráskor: {exc}", exc_info=True)
+        return True
+
+    callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(_handler)
+    if not ctypes.windll.kernel32.SetConsoleCtrlHandler(callback, 1):
+        logger.debug("SetConsoleCtrlHandler sikertelen")
+        return False
+    _console_handler_ref = callback
+    return True
 
 
 async def _run_until_shutdown(
@@ -135,6 +179,7 @@ async def _run_until_shutdown(
 
 
 def main() -> None:
+    make_console_lossy()
     # Early logging: logs before the settings load are buffered in memory
     # because the logging flag is not known yet. logging:false then creates
     # no stray log file, while logging:true loses no early warnings.
@@ -226,6 +271,10 @@ def main() -> None:
     except (OSError, ValueError):
         pass  # In some environments (e.g. non-main thread) SIGINT cannot be registered
 
+    # Ctrl+Break: without a handler it kills the process immediately
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, signal_handler)
+
     atexit.register(cleanup)
 
     loop_ready = threading.Event()
@@ -251,9 +300,33 @@ def main() -> None:
     # Wait until the asyncio event loop has actually started (max 5 s)
     loop_ready.wait(timeout=5.0)
 
+    # Filled by _urgent_shutdown()
+    cleanup_threads: list[threading.Thread] = []
+
+    def _urgent_shutdown() -> None:
+        """Stop the fan while Windows is already ending the process.
+
+        Runs when the console window is closed (on a Windows-owned thread)
+        and on Qt's aboutToQuit, the last call of a Windows logoff or
+        shutdown – code after app.exec() is not reached then. cleanup()
+        may block for seconds (ANT+ thread, subprocess), hence the thread:
+        the time left belongs to the fan-stop sequence.
+        """
+        if not cleanup_threads:
+            t = threading.Thread(target=cleanup, daemon=True, name="Cleanup")
+            cleanup_threads.append(t)
+            t.start()
+        deadline = time.monotonic() + CONSOLE_CLOSE_TIMEOUT
+        asyncio_thread.join(timeout=CONSOLE_CLOSE_TIMEOUT)
+        cleanup_threads[0].join(timeout=max(0.0, deadline - time.monotonic()))
+
+    _install_console_close_handler(_urgent_shutdown)
+
     def _finish_shutdown() -> None:
         """Shared shutdown steps (HUD and headless branches)."""
         cleanup()
+        for t in cleanup_threads:
+            t.join(timeout=SHUTDOWN_JOIN_TIMEOUT)
         # Signal the shutdown event → the asyncio loop stops reliably
         try:
             loop.call_soon_threadsafe(shutdown_event.set)
@@ -288,10 +361,12 @@ def main() -> None:
         def _qt_message_filter(mode: QtMsgType, _context: Any, message: str) -> None:
             if "SetProcessDpiAwarenessContext" in message:
                 return  # suppress
-            sys.stderr.write(message + "\n")
+            if sys.stderr is not None:
+                sys.stderr.write(message + "\n")
 
         qInstallMessageHandler(_qt_message_filter)
         app = QApplication(sys.argv)
+        app.aboutToQuit.connect(_urgent_shutdown)
         qInstallMessageHandler(None)  # type: ignore[arg-type]  # restore the default handler
         hud = HUDWindow(controller, app)
         hud_ref[0] = hud

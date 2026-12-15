@@ -433,7 +433,7 @@ A hangerő és ki/bekapcsolás a jobb egérgombos menüből is elérhető, és a
 
 Ha `close_at_zwiftapp_exe` értéke `true`, a program ~10 másodpercenként ellenőrzi, hogy a `ZwiftApp.exe` fut-e. Ha a Zwift futott és kilép, a program automatikusan leáll (tricorder becsukás hanggal). Ha a Zwift az indítástól számított 5 percen belül el sem indul, a program szintén kilép.
 
-> **Csak Windows.** A folyamatlista a `tasklist` paranccsal olvasható, ezért a figyelés más rendszeren automatikusan kikapcsol (a beállítás értékétől függetlenül), és a log egy info-sorral jelzi ezt. Nélküle Linuxon/macOS-en a „Zwift nem fut" válasz miatt a program 5 perc után magától leállt volna.
+> **Csak Windows.** A folyamatlista a Windows API-jával (tartalékként a `tasklist` paranccsal) olvasható, ezért a figyelés más rendszeren automatikusan kikapcsol (a beállítás értékétől függetlenül), és a log egy info-sorral jelzi ezt. Nélküle Linuxon/macOS-en a „Zwift nem fut" válasz miatt a program 5 perc után magától leállt volna.
 
 ---
 

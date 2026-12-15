@@ -21,13 +21,16 @@ import getpass
 import os
 import sys
 import threading
-from typing import Any
+import time
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import requests
 
 from smart_fan_controller.config import ZwiftApiConfig, load_settings
 from smart_fan_controller.config.loader import save_zwift_api_credentials
 from smart_fan_controller.config.schemas import MIN_ZWIFT_POLL_INTERVAL
+from smart_fan_controller.earlylog import make_console_lossy
 
 from . import logsetup
 from .api import ZwiftAPIClient, ZwiftAuth
@@ -36,10 +39,50 @@ from .runtime import (
     DEFAULT_POLL_INTERVAL,
     UDPBroadcaster,
     ZwiftDataStore,
+    _backoff_seconds,
     run_polling_loop,
 )
 
+_T = TypeVar("_T")
+
+# Login / profile attempts on a transient error (~4.5 minutes in total)
+STARTUP_ATTEMPTS = 12
+
 __version__ = "1.2.0"
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Whether retrying may help (network down, server error, rate limit)."""
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = exc.response.status_code if exc.response is not None else 0
+        return status == 429 or status >= 500
+    return isinstance(
+        exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+    )
+
+
+def _retry_transient(func: Callable[[], _T]) -> _T:
+    """Call *func*, retrying the transient network errors with a backoff.
+
+    The main app starts this process only once: giving up on the first
+    failure (PC just woke up, Wi-Fi not connected yet) meant no Zwift data
+    for the whole ride. Any other error (bad password) is raised at once.
+    """
+    attempt = 1
+    while True:
+        try:
+            return func()
+        except requests.RequestException as exc:
+            if attempt >= STARTUP_ATTEMPTS or not _is_transient(exc):
+                raise
+            delay = _backoff_seconds(attempt)
+            log.warning(
+                f"⚠️  Hálózati hiba, újrapróbálkozás {delay:.0f}s múlva / "
+                f"Network error, retrying in {delay:.0f}s "
+                f"({attempt}/{STARTUP_ATTEMPTS}): {exc}"
+            )
+            time.sleep(delay)
+            attempt += 1
 
 
 def _default_settings_path() -> str:
@@ -152,6 +195,7 @@ def resolve_credentials(
 
 
 def main(argv: list[str] | None = None) -> int:
+    make_console_lossy()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -209,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     auth = ZwiftAuth(username, password, debug=args.debug)
     log.info("Bejelentkezés folyamatban / Logging in …")
     try:
-        auth.login()
+        _retry_transient(auth.login)
     except requests.exceptions.HTTPError as exc:
         log.error(f"❌ Bejelentkezés sikertelen / Login failed: {exc}")
         auth.close()
@@ -226,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     client = ZwiftAPIClient(auth, debug=args.debug)
     try:
         log.info("Profil lekérése / Fetching profile …")
-        profile: dict[str, Any] = client.get_profile()
+        profile: dict[str, Any] = _retry_transient(client.get_profile)
     except Exception as exc:  # noqa: BLE001
         log.error(f"❌ Profil lekérése sikertelen / Failed to fetch profile: {exc}")
         client.close()
@@ -263,6 +307,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     except KeyboardInterrupt:
         log.info("Leállítás / Stopping …")
+        # Not 0: that means "Zwift is not running" to the main app, which
+        # would restart the process – this stop was deliberate.
+        return 130
     finally:
         stop_event.set()
         broadcaster.close()

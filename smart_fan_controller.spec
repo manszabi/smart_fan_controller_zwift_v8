@@ -32,10 +32,10 @@ main_a = Analysis(
         # __file__-hez képest keresi, ezért a package-beli helyre kell tenni.
         ('smart_fan_controller/config/settings.default.json', 'smart_fan_controller/config'),
         # LCARS Antonio fontok: a hud.py a package-beli fonts/ mappából tölti
-        # (frozen esetben <exe_dir>/smart_fan_controller/fonts).
+        # (az exe mellett: _internal/smart_fan_controller/fonts).
         ('smart_fan_controller/fonts', 'smart_fan_controller/fonts'),
         # LCARS hangeffektek: a hud.py a package-beli sounds/ mappából tölti
-        # (frozen esetben <exe_dir>/smart_fan_controller/sounds).
+        # (az exe mellett: _internal/smart_fan_controller/sounds).
         ('smart_fan_controller/sounds', 'smart_fan_controller/sounds'),
     ],
     hiddenimports=[

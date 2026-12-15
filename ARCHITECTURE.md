@@ -249,6 +249,7 @@ smart_fan_controller/
 │   ├── theme.py         # LCARS szinpaletta + cache-elt QColor/QBrush helperek
 │   ├── widgets.py       # QPainter-rel rajzolt LCARS widgetek (header, footer, meterek)
 │   ├── sound.py         # LCARSSoundManager (fajl alapu hangeffektek)
+│   ├── resources.py     # fonts/ es sounds/ mappa helye (forras + PyInstaller)
 │   ├── window.py        # HUDWindow (fo lebego ablak)
 │   └── hud.py           # visszafele kompatibilis aggregator (re-export)
 │

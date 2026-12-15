@@ -14,7 +14,6 @@ import logging
 import math
 import os
 import platform as _platform
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -38,6 +37,7 @@ from smart_fan_controller.config.loader import (
     save_hud_settings_only,
 )
 from smart_fan_controller.ui import theme
+from smart_fan_controller.ui.resources import resource_dir
 from smart_fan_controller.ui.sound import LCARSSoundManager
 from smart_fan_controller.ui.theme import qcolor
 from smart_fan_controller.ui.widgets import (
@@ -397,9 +397,6 @@ class HUDWindow(QWidget):
     def _try_load_lcars_font(self) -> None:
         """Load the Antonio font from the package fonts/ directory.
 
-        Search order:
-          1. <package_dir>/fonts/Antonio-{Bold,Regular}.ttf
-          2. <exe_dir>/smart_fan_controller/fonts/...   (PyInstaller frozen)
         When the fonts are absent a system font is used as fallback.
 
         The fonts ship inside the package and QFontDatabase loads TTFs on
@@ -408,15 +405,7 @@ class HUDWindow(QWidget):
         the HUD fell back to a generic system font for no reason.
         """
         try:
-            if getattr(sys, "frozen", False):
-                base_dir = os.path.join(
-                    os.path.dirname(os.path.abspath(sys.executable)),
-                    "smart_fan_controller",
-                )
-            else:
-                # window.py lives in smart_fan_controller/ui/ → package root is one up
-                base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            font_dir = os.path.join(base_dir, "fonts")
+            font_dir = resource_dir("fonts")
 
             loaded = 0
             for style in ("Bold", "Regular"):
