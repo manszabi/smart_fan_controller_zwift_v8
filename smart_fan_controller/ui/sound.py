@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import wave
 
 from PySide6.QtCore import QUrl
+
+from .resources import resource_dir
 
 logger = logging.getLogger("zwift_fan_controller_new")
 
@@ -62,21 +63,8 @@ class LCARSSoundManager:
 
     @staticmethod
     def sounds_dir() -> str:
-        """Directory of the sound files (source checkout and PyInstaller).
-
-        Search order (same logic as the fonts/ directory):
-          1. <package_dir>/sounds                     (smart_fan_controller/sounds)
-          2. <exe_dir>/smart_fan_controller/sounds    (PyInstaller frozen)
-        """
-        if getattr(sys, "frozen", False):
-            base_dir = os.path.join(
-                os.path.dirname(os.path.abspath(sys.executable)),
-                "smart_fan_controller",
-            )
-        else:
-            # sound.py lives in smart_fan_controller/ui/ → package root is one up
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        return os.path.join(base_dir, "sounds")
+        """Directory of the sound files (source checkout and PyInstaller)."""
+        return resource_dir("sounds")
 
     def _load_all(self) -> None:
         """Load every effect from the sounds/ directory.

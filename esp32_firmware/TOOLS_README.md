@@ -180,7 +180,7 @@ Az "inteligens alkalmazáskezelés" (Windows Defender SmartScreen) blokkolja a l
 
 ### "AUTH sikertelen"
 - Rossz PIN? Alapért: `123456`. Próbáld `--pin`-nel.
-- Auth lockout (5 sikertelen kísérlet után) → reset gombbal térj vissza, vagy várd meg a ~5 perces feloldást.
+- Auth lockout (5 sikertelen kísérlet után) → reset gombbal térj vissza, vagy várd meg a 60 másodperces feloldást.
 
 ---
 

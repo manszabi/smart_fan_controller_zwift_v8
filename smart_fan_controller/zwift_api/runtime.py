@@ -5,7 +5,6 @@ import json
 import logging
 import platform as _platform
 import socket
-import struct
 import threading
 import time
 from typing import Any
@@ -86,16 +85,6 @@ class UDPBroadcaster:
         self._host = host
         self._port = port
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        if _platform.system() == "Windows":
-            # Windows quirk: when the target port is not listening (the main
-            # app has not started yet), the ICMP "port unreachable" causes a
-            # ConnectionResetError on the SENDING socket at the next
-            # operation. The SIO_UDP_CONNRESET ioctl disables that report.
-            try:
-                SIO_UDP_CONNRESET = -1744830452  # 0x9800000C
-                self._sock.ioctl(SIO_UDP_CONNRESET, struct.pack("I", 0))
-            except (OSError, AttributeError, ValueError) as exc:
-                log.debug(f"SIO_UDP_CONNRESET beállítás sikertelen: {exc}")
 
     def send(self, data: dict[str, Any]) -> None:
         """JSON-encode *data* and send it via UDP."""

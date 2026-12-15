@@ -299,4 +299,7 @@ if __name__ == "__main__":
     finally:
         import sys
         if sys.platform == "win32":
-            input("\nNyomj Entert az ablak bezárásához...")
+            try:
+                input("\nNyomj Entert az ablak bezárásához...")
+            except (EOFError, RuntimeError):
+                pass  # no interactive console

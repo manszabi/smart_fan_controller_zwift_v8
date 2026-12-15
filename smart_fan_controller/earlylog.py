@@ -1,4 +1,4 @@
-"""Bounded in-memory buffer for the log records emitted before setup.
+"""Early logging helpers: bounded record buffer, encoding-safe console.
 
 Both the main application and the ``zwift_api`` helper process have to
 log before they know whether logging is enabled at all – the
@@ -20,8 +20,9 @@ so the ``zwift_api`` helper process can share it without pulling in the
 from __future__ import annotations
 
 import logging
+import sys
 
-__all__ = ["EarlyLogBuffer", "DEFAULT_CAPACITY"]
+__all__ = ["EarlyLogBuffer", "DEFAULT_CAPACITY", "make_console_lossy"]
 
 # Settings validation emits at most one warning per field, and the schema
 # has well under a hundred fields – a thousand records is far past any
@@ -87,3 +88,16 @@ class EarlyLogBuffer(logging.Handler):
             f"EarlyLogBuffer(records={len(self.records)}, "
             f"dropped={self.dropped}, capacity={self.capacity})"
         )
+
+
+def make_console_lossy() -> None:
+    """Never fail on characters the console code page cannot represent.
+
+    With a redirected output Python (before 3.15) uses the ANSI code page
+    (cp1250 on a Hungarian Windows), where every emoji in the messages
+    raised UnicodeEncodeError and the line was lost.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")

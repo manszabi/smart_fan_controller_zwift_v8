@@ -66,6 +66,14 @@ class ANTPlusInputHandler:
     MAX_RETRY_COOLDOWN = 30
     WATCHDOG_TIMEOUT = 30  # Stop the node after this many seconds without data
 
+    # Crank based power meters do not send 0 W while coasting: they repeat
+    # the last message with an unchanged event count. When the power pages
+    # keep arriving without a new event for this long, the rider is not
+    # pedaling (3 s: still above one revolution at 20 rpm).
+    COASTING_TIMEOUT = 3.0
+    COASTING_REPEAT_INTERVAL = 1.0  # pace of the substituted 0 W samples
+    _POWER_PAGES = (0x10, 0x12)  # standard power, crank torque
+
     # At startup / reconnect the USB ANT+ stick's libusb0 driver may need a
     # few hundred ms to become available. Typical transient errors on
     # Windows: "could not claim interface (resource busy)" and "device not
@@ -120,6 +128,8 @@ class ANTPlusInputHandler:
         self._lastdata: float = 0.0  # time of the last data of any kind (thread loop)
         self._node_started: float = 0.0  # node.start() launch time (for the watchdog)
         self.power_lastdata: float = 0.0
+        # Last real power event (0.0 = none since the node started)
+        self._power_event_time: float = 0.0
         self.hr_lastdata: float = 0.0
         self.power_connected: bool = False
         self.hr_connected: bool = False
@@ -208,6 +218,24 @@ class ANTPlusInputHandler:
         """
         self._lastdata = time.monotonic()
 
+    def _on_power_broadcast(self, data: Any) -> None:
+        """Power meter heartbeat + 0 W substitution while coasting.
+
+        openant only calls on_device_data when the event count changes, so
+        without this the last power value would linger after the rider
+        stops pedaling, and the fan would keep its level.
+        """
+        self._on_any_broadcast(data)
+        if not self._power_event_time or not data or data[0] not in self._POWER_PAGES:
+            return
+        now = time.monotonic()
+        if (
+            now - self._power_event_time >= self.COASTING_TIMEOUT
+            and now - self.power_lastdata >= self.COASTING_REPEAT_INTERVAL
+        ):
+            self.power_lastdata = now
+            self._put_power(0)
+
     def _on_data(self, page: Any, page_name: str, data: Any) -> None:
         """ANT+ data packet callback – routes power and HR data to the queues.
 
@@ -220,6 +248,7 @@ class ANTPlusInputHandler:
         now = time.monotonic()
         if isinstance(data, PowerData):
             self.power_lastdata = now
+            self._power_event_time = now
             self._put_power(data.instantaneous_power)
         elif isinstance(data, HeartRateData):
             self.hr_lastdata = now
@@ -335,6 +364,7 @@ class ANTPlusInputHandler:
         """
         if not _ANTPLUS_AVAILABLE:
             raise RuntimeError("openant könyvtár nem elérhető")
+        self._power_event_time = 0.0
         node = Node()
         devices: list[Any] = []
         try:
@@ -345,7 +375,7 @@ class ANTPlusInputHandler:
                 meter = PowerMeter(node, device_id=pid)
                 meter.on_found = self._make_on_found("ANT+ Power", "PowerMeter", meter)
                 meter.on_device_data = self._on_data
-                meter.on_update = self._on_any_broadcast
+                meter.on_update = self._on_power_broadcast
                 devices.append(meter)
 
             if self.ds.hr_source == DataSource.ANTPLUS and self.hr_enabled:

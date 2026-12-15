@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Simple serial port monitor for debugging."""
 
+import codecs
 import serial
 import serial.tools.list_ports
 import threading
@@ -75,6 +76,8 @@ class SerialMonitor:
         another thread, or every reconnect would leave an extra thread
         reading the same port concurrently.
         """
+        # Incremental: a multi-byte character may be split between two reads
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
         while self.running:
             try:
                 if self.ser and self.ser.is_open:
@@ -82,13 +85,10 @@ class SerialMonitor:
                         data = self.ser.read(self.ser.in_waiting)
                         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
-                        # Try to decode as text, fall back to hex for non-UTF-8 bytes
-                        try:
-                            text = data.decode('utf-8')
+                        # Non-UTF-8 bytes are shown as \xNN
+                        text = decoder.decode(data)
+                        if text:
                             print(f"[{timestamp}] RX: {text.rstrip()}")
-                        except UnicodeDecodeError:
-                            hex_str = ' '.join(f'{b:02x}' for b in data)
-                            print(f"[{timestamp}] RX: {hex_str}")
                     else:
                         time.sleep(0.01)
                 else:
