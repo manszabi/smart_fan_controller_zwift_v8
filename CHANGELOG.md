@@ -34,6 +34,13 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ### Javítva
 
+- **ESP32 firmware v7.19.0** (`esp32_firmware/`, a FanController_OTA_debug repóból
+  tükrözve): az OTA mostantól PIN-hez kötött (eddig a közelből bárki
+  feltölthetett firmware-t), a hibás-PIN zárolás újracsatlakozással már nem
+  kerülhető meg, és sikeres OTA után akkor is újraindul az eszköz, ha a kliens
+  azonnal bont. A `esp32_firmware/sender/ota.py` a feltöltés előtt elküldi a
+  PIN-t (`--pin`); a `run.bat`-ban a `PIN` változó állítható. A fő program
+  BLE-vezérlése változatlanul működik.
 - **A Zwift-lekérdező tovább futott, ha a főprogram összeomlott vagy kilőtték**
   (`procjob.py`): újraindítás után kettő küldte párhuzamosan az adatokat.
   Mostantól Windows Job Object köti a főprogramhoz, így a Windows minden

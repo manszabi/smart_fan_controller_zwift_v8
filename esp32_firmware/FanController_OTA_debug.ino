@@ -68,8 +68,8 @@
 #endif
 
 // ===================== VERSION INFO =====================
-#define FIRMWARE_VERSION "7.18.0"
-#define FIRMWARE_DATE "2026-09-02"
+#define FIRMWARE_VERSION "7.19.0"
+#define FIRMWARE_DATE "2026-12-15"
 
 // ===================== PINS =====================
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -259,7 +259,12 @@ static constexpr bool BLE_AUTH_REQUIRED = (sizeof(BLE_AUTH_PIN) > 1);
 #define AUTH_LOCKOUT_TIME_MS 60000  // 60 s zárolás a hibás kísérletek után
 
 bool isAuthenticated = false;
+// [FIX-ESP-67] A hibás-PIN számláló és a zárolás NEM kapcsolathoz kötött: bontáskor
+// eddig mindkettő nullázódott, így 4 rossz PIN → bontás → újracsatlakozás végtelen
+// próbálgatást engedett (a 60 s-os zárolás sosem ütött be). Most csak a zárolás
+// LEJÁRTA (vagy sikeres AUTH / újraindulás) nulláz → legfeljebb 5 próba percenként.
 int authAttempts = 0;
+bool authLocked = false;  // külön flag: a millis()==0 pillanatban indult zárolás se vesszen el
 unsigned long lockoutStart = 0;
 
 // ===================== BLE ÁLLAPOT =====================
@@ -881,8 +886,7 @@ class MyServerCallbacks : public BLEServerCallbacks {
     bleConnected = false;
     otaDeviceConnected = false;
     isAuthenticated = false;
-    authAttempts = 0;
-    lockoutStart = 0;
+    // [FIX-ESP-67] authAttempts / authLocked / lockoutStart szándékosan MARAD.
     bleDisconnectTime = millis();
     DBG("BLE disconnected");
 
@@ -897,7 +901,15 @@ class MyServerCallbacks : public BLEServerCallbacks {
     // bontáskor nem állt vissza, így egy MÁSODIK OTA-kliens már nem kapta meg.
     otaSendSize = true;
 
-    if (otaMode != OTA_NORMAL_MODE) {
+    if (otaPendingReboot) {
+      // [FIX-ESP-68] A telepítés már SIKERÜLT (az új image a következő boot-partíción
+      // van), csak az eredmény-üzenet kiküldése miatt vártunk 5 s-ot. Eddig a bontás
+      // ezt "megszakadt OTA"-nak vette és törölte az ütemezett újraindítást → az eszköz
+      // a RÉGI firmware-rel futott tovább a következő resetig. Most azonnal indulunk
+      // újra (a callbackből nem resetelünk: az otaLoop() végzi el a loop-taszkban).
+      DBG("BLE disconnected after successful OTA → reboot now");
+      otaRebootAt = millis();
+    } else if (otaMode != OTA_NORMAL_MODE) {
       DBG("OTA interrupted – resetting OTA state");
       otaResetState();  // [FIX-ESP-57]
       otaPendingReboot = false;
@@ -938,11 +950,16 @@ class MyCallbacks : public BLECharacteristicCallbacks {
     }
 
     if (val.startsWith("AUTH:")) {
-      if (lockoutStart != 0 && millis() - lockoutStart < AUTH_LOCKOUT_TIME_MS) {
-        DBG("Auth locked");
-        pCharacteristic->setValue("AUTH_LOCKED");
-        pCharacteristic->notify();
-        return;
+      if (authLocked) {
+        if (millis() - lockoutStart < AUTH_LOCKOUT_TIME_MS) {  // wrap-safe (unsigned)
+          DBG("Auth locked");
+          pCharacteristic->setValue("AUTH_LOCKED");
+          pCharacteristic->notify();
+          return;
+        }
+        // [FIX-ESP-67] lejárt a zárolás → új 5 próbás keret
+        authLocked = false;
+        authAttempts = 0;
       }
 
       // [MOD-24] Összehasonlítás a már meglévő `val` puffere felett, substring-allokáció
@@ -960,6 +977,7 @@ class MyCallbacks : public BLECharacteristicCallbacks {
         authAttempts++;
         DBG("Auth failed");
         if (authAttempts >= MAX_AUTH_ATTEMPTS) {
+          authLocked = true;
           lockoutStart = millis();
           DBG("Auth lockout");
           pCharacteristic->setValue("AUTH_LOCKED");
@@ -1063,6 +1081,24 @@ class OtaCallbacks : public BLECharacteristicCallbacks {
     if (pData == NULL || len == 0) return;
 
     OTA_DBG("OTA packet");
+
+    // [FIX-ESP-66] Az OTA-karakterisztika eddig AUTH nélkül is mindent elfogadott:
+    // a közelből bárki feltölthetett/telepíttethetett firmware-t, formázhatta vagy
+    // törölhette a fájlrendszert. Mostantól ugyanaz a PIN kell, mint a fan-parancsokhoz
+    // (AUTH:<pin> a ffe1 karakterisztikán, ugyanabban a kapcsolatban). A választ csak a
+    // vezérlő-csomagokra küldjük, a 0xFB adat-darabokra nem (ne árasszuk el a notify-t).
+    if (BLE_AUTH_REQUIRED && !isAuthenticated) {
+      if (pData[0] != OTA_RX_PART_CHUNK) {
+        DBG_P("OTA cmd rejected (no auth), cmd=0x");
+        DBG_VLN(pData[0], HEX);
+        if (pOtaTx) {
+          String result = String((char)OTA_TX_RESULT) + "ERR: AUTH_REQUIRED";
+          pOtaTx->setValue(result.c_str());
+          pOtaTx->notify();
+        }
+      }
+      return;
+    }
 
     // [FIX-ESP-62] Csonka csomagnál eddig a fejléc-mezőket a BLE értékpuffer VÉGÉN
     // TÚL olvastuk (0xFB: pData[1]; 0xFE/0xFF: pData[1..4]). A 0xFC-nek már volt

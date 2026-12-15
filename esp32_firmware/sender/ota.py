@@ -1,10 +1,12 @@
 """
 BLE OTA kuldo (CRC-s, firmware >= 7.9.0) a FanController_OTA_debug-hoz.
 Eredet: fbiego ESP32_BLE_OTA protokoll. Reszletek/valtozasok: sender/README.md.
-Hasznalat: python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin"
+Hasznalat: python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin" [--pin 123456]
+[FIX-22] Firmware >= 7.19.0: az OTA elott AUTH:<pin> kell a ffe1 karakterisztikan.
 """
 
 from os import path
+import argparse
 import asyncio
 import math
 import sys
@@ -21,6 +23,10 @@ header = """####################################################################
 UART_SERVICE_UUID = "fb1e4001-54ae-4a28-9f74-dfccb248601d"
 UART_RX_CHAR_UUID = "fb1e4002-54ae-4a28-9f74-dfccb248601d"
 UART_TX_CHAR_UUID = "fb1e4003-54ae-4a28-9f74-dfccb248601d"
+# [FIX-22] A ventilator-karakterisztika: itt megy az AUTH:<pin> (ugyanaz, mint diag_client.py)
+FAN_CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
+DEFAULT_PIN = "123456"
+AUTH_TIMEOUT = 5.0
 
 PART = 16000
 MTU = 100
@@ -49,7 +55,43 @@ async def scan_devices():
             print(f"  {d.address}  {d.name or '(no name)'}")
     print()
 
-async def start_ota(ble_address: str, file_name: str):
+async def authenticate(client: BleakClient, pin: str) -> bool:
+    """[FIX-22] AUTH:<pin> a ffe1-en; True, ha AUTH_OK jott. A firmware 7.19.0 ota
+    az OTA-karakterisztika minden vezerlo-csomagjat elutasitja ('ERR: AUTH_REQUIRED')
+    sikeres AUTH nelkul. Az AUTH a kapcsolathoz kotott: bontas utan ujra kell."""
+    reply = {"v": None}
+    got = asyncio.Event()
+
+    def on_fan_notify(_handle, data: bytearray):
+        if data.startswith((b"AUTH_OK", b"AUTH_FAIL", b"AUTH_LOCKED")):
+            reply["v"] = bytes(data).decode("ascii", "replace").strip()
+            got.set()
+
+    await client.start_notify(FAN_CHAR_UUID, on_fan_notify)
+    try:
+        await client.write_gatt_char(FAN_CHAR_UUID, f"AUTH:{pin}".encode(), response=True)
+        try:
+            await asyncio.wait_for(got.wait(), timeout=AUTH_TIMEOUT)
+        except asyncio.TimeoutError:
+            print("AUTH timeout: nincs valasz a ffe1 karakterisztikan (hatotav? masik kliens csatlakozva?).")
+            return False
+    finally:
+        try:
+            await client.stop_notify(FAN_CHAR_UUID)
+        except Exception:
+            pass
+
+    if reply["v"] == "AUTH_OK":
+        print("AUTH OK")
+        return True
+    if reply["v"] == "AUTH_LOCKED":
+        print("AUTH LEZARVA: tul sok hibas PIN — varj 60 mp-et, majd probald ujra a HELYES PIN-nel.")
+    else:
+        print("AUTH sikertelen: hibas PIN (--pin).")
+    return False
+
+
+async def start_ota(ble_address: str, file_name: str, pin: str = DEFAULT_PIN):
     device = await BleakScanner.find_device_by_address(ble_address, timeout=20.0)
     disconnected_event = asyncio.Event()
     # [FIX-21] Az OTA-eredmeny (0x0F) jelzese - a regi `while not ota_done: sleep()`
@@ -153,6 +195,10 @@ async def start_ota(ble_address: str, file_name: str):
         global total
         total = fileParts
 
+        if not await authenticate(client, pin):
+            print("-----------OTA FAILED — AUTH nelkul az eszkoz nem fogad frissitest--------------")
+            return
+
         await client.start_notify(UART_TX_CHAR_UUID, handle_rx)
 
         await asyncio.sleep(2.0)
@@ -184,7 +230,7 @@ async def start_ota(ble_address: str, file_name: str):
             try:
                 await asyncio.wait_for(disconnected_event.wait(), timeout=20.0)
                 print("\n-----------Complete--------------")
-            except TimeoutError:
+            except asyncio.TimeoutError:  # [FIX-22] Py 3.8–3.10: NEM azonos a beepitett TimeoutError-ral
                 print("\n(timeout: nincs disconnect 20s alatt — ellenőrizd az eszközt)")
         else:
             print("-----------OTA FAILED — lásd a fenti 'OTA result'-ot--------------")
@@ -199,22 +245,34 @@ def isValidAddress(address):
     return bool(mac_regex.match(address)) or bool(uuid_regex.match(address))
 
 if __name__ == "__main__":
+    # [FIX-22] Windows-konzol (cp852/cp1252) vagy atiranyitott kimenet: a nem kodolhato
+    # karakter (pl. a progress bar '█') ne dobjon UnicodeEncodeError-t.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     print(header)
     try:
-        if len(sys.argv) > 2:
+        ap = argparse.ArgumentParser(description="BLE OTA kuldo (FanController_OTA_debug)")
+        ap.add_argument("address", nargs="?", help='BLE cim, pl. "01:23:45:67:89:ab"')
+        ap.add_argument("file", nargs="?", help="firmware .bin")
+        ap.add_argument("--pin", default=DEFAULT_PIN, help=f"BLE AUTH PIN (alapert: {DEFAULT_PIN})")
+        args = ap.parse_args()
+        if args.address and args.file:
             print("Trying to start OTA update")
-            if isValidAddress(sys.argv[1]) and path.exists(sys.argv[2]):
+            if isValidAddress(args.address) and path.exists(args.file):
                 if DEBUG:
                     asyncio.run(scan_devices())
-                asyncio.run(start_ota(sys.argv[1], sys.argv[2]))
+                asyncio.run(start_ota(args.address, args.file, args.pin))
             else:
-                if not isValidAddress(sys.argv[1]):
-                    print("Invalid Address: ", sys.argv[1])
-                if not path.exists(sys.argv[2]):
-                    print("File not found: ", sys.argv[2])
+                if not isValidAddress(args.address):
+                    print("Invalid Address: ", args.address)
+                if not path.exists(args.file):
+                    print("File not found: ", args.file)
         else:
             print("Specify the device address and firmware file")
-            print(">python ota.py \"01:23:45:67:89:ab\" \"firmware.bin\"")
+            print(">python ota.py \"01:23:45:67:89:ab\" \"firmware.bin\" [--pin 123456]")
     finally:
         try:
             input("\nNyomj ENTER-t az ablak bezárásához...")

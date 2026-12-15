@@ -559,6 +559,40 @@ váltáskor kézzel kellett észrevenni (a NimBLE alatt `[[deprecated]]` `BLE290
 
 ---
 
+## v7.19.0 — BLE-biztonság + OTA-újraindulás
+
+- **[FIX-ESP-66]** 2026-12-15: **Az OTA PIN nélkül is működött.** A ventilátor-parancsok
+  (`LEVEL:`/`ROLLER:`/`DIAG?`/`DIAGCLR`) ellenőrizték az `isAuthenticated`-et, az
+  `OtaCallbacks::onWrite` viszont nem: egy puszta BLE-kapcsolattal bárki feltölthetett és
+  telepíttethetett saját firmware-t, formázhatta (`0xEF`) vagy törölhette (`0xFD`) a
+  fájlrendszert. Most az OTA-karakterisztika minden csomagját eldobja, amíg ugyanebben a
+  kapcsolatban nem volt sikeres `AUTH:<pin>` a `ffe1`-en. A vezérlő-csomagokra (nem a
+  `0xFB` adat-darabokra, hogy ne árasszuk el a notify-t) `0x0F "ERR: AUTH_REQUIRED"` megy
+  vissza. **A `sender/ota.py` ehhez igazítva (`[FIX-22]`)**: az OTA előtt automatikusan
+  hitelesít (`--pin`, alapért. `123456`). Az új küldő a régebbi firmware-rel is működik
+  (az `AUTH:` ott is létezett).
+- **[FIX-ESP-67]** **A hibás-PIN zárolás újracsatlakozással kijátszható volt.** Az
+  `onDisconnect` nullázta az `authAttempts`-et és a `lockoutStart`-ot, így 4 rossz PIN →
+  bontás → újracsatlakozás korlátlan próbálgatást engedett (a 6 jegyű PIN 10⁶ értéke
+  így reális idő alatt végigpróbálható). Most a számláló és a zárolás bontás után is
+  megmarad; csak a zárolás **lejárta** (új 5 próbás keret), sikeres AUTH vagy újraindulás
+  nulláz → legfeljebb 5 próba / 60 s. A zárolás külön `authLocked` flaget kapott (a
+  `lockoutStart == 0` mint „nincs zárolás" jelzés a `millis()==0` pillanatban hibázott volna).
+- **[FIX-ESP-68]** **Sikeres OTA után elmaradhatott az újraindulás.** A `performUpdate()`
+  sikeres `Update.end()` után, élő kapcsolatnál, az eredmény kiküldése miatt 5 s-ra
+  ütemezi a rebootot (`otaPendingReboot`). Ha a kliens ezalatt bontott, az `onDisconnect`
+  (mivel `otaMode` még nem `NORMAL`) „megszakadt OTA"-nak vette, és **törölte** az
+  ütemezett újraindítást → az új image a boot-partíción várt, de a régi firmware futott
+  tovább a következő resetig, miközben a kliens `OTA done`-t kapott. Most bontáskor, ha
+  `otaPendingReboot` igaz, a reboot azonnalira hozódik előre (maga a reset az `otaLoop()`-ban,
+  a loop-taszkban történik, nem a BLE-callbackben).
+
+*Ellenőrzés: mindkét cél `--warnings all` mellett hiba- és figyelmeztetés-mentesen fordul
+`esp32:esp32@3.3.11` alatt. Flash: C3 692 383 → **692 617**, C6 794 414 → **794 648** bájt.
+Az `ota.py` szimulált eszközzel tesztelve (helyes / hibás PIN, zárolás, AUTH-válasz nélkül).*
+
+---
+
 ## v7.18.0 — SPIFFS → LittleFS
 
 - **[FIX-ESP-65]** 2026-09-02: **7.18.0** — **A `spiffs` partíción LittleFS fut, nem SPIFFS.**

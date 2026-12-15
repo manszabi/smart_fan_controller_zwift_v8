@@ -9,7 +9,7 @@ program parancsait.
 > [manszabi/FanController_OTA_debug](https://github.com/manszabi/FanController_OTA_debug)
 > repó. Az itteni másolat kényelmi célú, hogy a szoftver és a firmware egy
 > helyen legyen áttekinthető. Módosítást mindig **mindkét helyre** vezess át
-> (ez a másolat a firmware-repó `v7.18.0` állapotát tükrözi).
+> (ez a másolat a firmware-repó `v7.19.0` állapotát tükrözi).
 
 ## Hogyan kapcsolódik a fő programhoz?
 
@@ -33,10 +33,10 @@ eszköznév `FanController`.
 |---|---|
 | `FanController_OTA_debug.ino` | **A firmware maga** (Arduino vázlat, ~2700 sor): BLE vezérlés + PIN-auth, relé-állapotgép break-before-make váltással, kézi (gombos) mód, failsafe-védelem, relé-visszajelzés figyelés (H11AA1M optocsatoló), fokozat-mentés áramszünetre (RTC+NVS), BLE OTA frissítés CRC-vel és health-checkkel, deep sleep, diagnosztikai napló. |
 | `README.md` | A firmware saját, részletes (magyar) dokumentációja: hardver/pinkiosztás, üzemmódok, gombvezérlés, OTA, hibaelhárítás. **Ezt olvasd először.** |
-| `verhistory.md` | A firmware teljes verziótörténete (v7.0.0 → v7.18.0). |
+| `verhistory.md` | A firmware teljes verziótörténete (v7.0.0 → v7.19.0). |
 | `partitions_custom.csv` | Egyedi flash-partíciós tábla (két OTA app-partíció + a `spiffs` címkéjű adatpartíció az OTA-átmenethez — v7.18.0 óta LittleFS fut rajta). |
 | `build.sh` | Fordítás arduino-cli-vel (XIAO ESP32-C3 alapból; `TARGET=c6` a C6-hoz). |
-| `sender/ota.py` | **BLE OTA feltöltő**: az új firmware `.bin` feltöltése vezeték nélkül (részenkénti CRC32-vel, újraküldéssel). `sender/discover.py`: BLE-eszközök listázása; `sender/run.bat`: Windows-indító. |
+| `sender/ota.py` | **BLE OTA feltöltő**: az új firmware `.bin` feltöltése vezeték nélkül (részenkénti CRC32-vel, újraküldéssel; v7.19.0 óta előtte PIN-azonosítás, `--pin`). `sender/discover.py`: BLE-eszközök listázása; `sender/run.bat`: Windows-indító. |
 | `diag_client.py` | A készülék hibanaplójának (diag.log) lekérése BLE-n (`DIAG?`). |
 | `fan_stress.py` | Stressz-teszt: fokozatok folyamatos váltogatása a ritka, terhelés alatti hibák (pl. brownout) kiprovokálására. |
 | `serial_monitor.py` | Egyszerű soros monitor a fejlesztéshez/debughoz. |
@@ -51,11 +51,12 @@ eszköznév `FanController`.
    fordítható – board: *XIAO_ESP32C3*, partíció: `partitions_custom.csv`.
 2. **Első feltöltés:** USB-n (utána már mehet vezeték nélkül).
 3. **További frissítések OTA-val:**
-   `python sender/ota.py "<MAC-cím>" "FanController_OTA_debug.ino.bin"`
+   `python sender/ota.py "<MAC-cím>" "FanController_OTA_debug.ino.bin" --pin 123456`
+   (v7.19.0 óta az OTA is PIN-hez kötött; a régi, PIN-t nem küldő `ota.py` már nem működik).
 4. **Ellenőrzés:** a HUD-ból vagy a `diag_client.py`-jal lekérdezhető a
-   diag.log – az első sora a futó stabil verzió (`[ver] 7.18.0`).
+   diag.log – az első sora a futó stabil verzió (`[ver] 7.19.0`).
 
-## Mi változott v7.14.9 óta (v7.15.0 – v7.18.0)
+## Mi változott v7.14.9 óta (v7.15.0 – v7.19.0)
 
 - **v7.15.0 – `[FIX-ESP-55]` deep sleep alatt beragadó görgő-relé.** Alvás közben a
   digitális IO tápdomain lekapcsol, a GPIO-k lebegnek, így szivárgó áram vagy zaj
@@ -82,6 +83,16 @@ eszköznév `FanController`.
   > **Egyszeri hatás a frissítéskor:** az első boot a régi, SPIFFS-formátumú partíciót nem
   > tudja felcsatolni, ezért **megformázza** → a korábbi `diag.log` elveszik. Ez a naplóban
   > is látszik: `[fs] mount failed -> formatted`.
+- **v7.19.0 – BLE-biztonság + OTA-újraindulás:**
+  - `[FIX-ESP-66]` Az **OTA eddig PIN nélkül is működött**: a közelből bárki feltölthetett
+    firmware-t. Most ugyanaz az `AUTH:<pin>` kell hozzá, mint a ventilátor-parancsokhoz.
+    A `sender/ota.py` ezt automatikusan elküldi (`--pin`, alapért. `123456`;
+    a `sender/run.bat`-ban a `PIN` változó).
+  - `[FIX-ESP-67]` A hibás-PIN **zárolás újracsatlakozással kijátszható volt**. Most
+    bontás után is megmarad (max. 5 próba / 60 s). A fő program ezt nem érinti: rossz
+    PIN-nél (`AUTH_FAIL`/`AUTH_LOCKED`) eddig is leállt a próbálkozással.
+  - `[FIX-ESP-68]` Sikeres OTA után, ha a kliens 5 s-on belül bontott, **elmaradt az
+    újraindulás** és a régi firmware futott tovább. Most azonnal újraindul.
 
 ## A 2026-08-24-i átvilágítás eredménye (v7.14.8 – v7.14.9)
 

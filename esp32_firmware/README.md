@@ -3,7 +3,7 @@
 ESP32-C3/C6 alapú **háromfokozatú ventilátor- és görgővezérlő**, BLE-n keresztül
 irányítható, OTA firmware-frissítéssel, és beépített diagnosztikai naplóval.
 
-**Aktuális firmware verzió:** `7.18.0` (2026-09-02)
+**Aktuális firmware verzió:** `7.19.0` (2026-12-15)
 
 > **Fő relé (`RELAY_MAIN`):** ez a relé kapcsolja a **görgőt ÉS a ventilátor tápját**
 > együtt (egy edzéshez kell a görgő; görgő/táp nélkül a ventilátor haszontalan).
@@ -223,8 +223,11 @@ A vezérlő parancsokat a `ffe1` karakterisztikára kell írni (UTF-8 szöveg):
 | `DIAG?` | Diagnosztikai napló lekérése | `0x02"DIAG_BEGIN"` … `0x04"DIAG_END"` |
 | `DIAGCLR` | Diagnosztikai napló törlése | `DIAG_CLEARED` |
 
-**Hitelesítés:** minden vezérlő parancs (LEVEL/ROLLER/DIAG) **AUTH-ot igényel**.
-Sikertelen kísérletek: **5 próbálkozás után 60 mp-es zárolás** (`AUTH_LOCKED`).
+**Hitelesítés:** minden vezérlő parancs (LEVEL/ROLLER/DIAG) **és v7.19.0 óta az OTA is**
+**AUTH-ot igényel** (az AUTH a kapcsolathoz kötött: bontás után újra kell).
+Sikertelen kísérletek: **5 próbálkozás után 60 mp-es zárolás** (`AUTH_LOCKED`). A számláló
+és a zárolás v7.19.0 óta **bontás után is megmarad** (csak a zárolás lejárta, sikeres AUTH
+vagy újraindulás nullázza), így újracsatlakozással nem kerülhető meg.
 
 ### Relé-kapcsolás (break-before-make)
 
@@ -456,6 +459,10 @@ A frissítés a dedikált OTA BLE szolgáltatáson keresztül történik. Védel
   következő part kérése csak CRC-OK + sikeres írás után megy ki.
   ⚠️ **Nincs visszafelé kompatibilitás**: a régi (CRC nélküli) küldő nem támogatott.
   A hozzá tartozó CRC-s küldő ebben a repóban van: **[`sender/ota.py`](sender/)**.
+- **PIN-védett OTA** (`[FIX-ESP-66]`, 7.19.0): az OTA-karakterisztika csak sikeres
+  `AUTH:<pin>` után fogad vezérlő-csomagot (BEGIN/méret/part-vége/törlés/formázás);
+  enélkül `0x0F "ERR: AUTH_REQUIRED"`. Az `ota.py` az OTA előtt automatikusan
+  hitelesít (`--pin`).
 - **CRC32 önteszt → OTA letiltás** (7.14.0): bootkor a `crc32_zlib` rutin ismert
   vektorral ellenőrződik (`crc32("123456789")==0xCBF43926`), **release buildben is**.
   Ha **bukik** (a fordítás/optimalizálás elrontotta a rutint), az **OTA BLE-szolgáltatás
@@ -617,6 +624,7 @@ A teljes, részletes változás-napló ([MOD-x] / [FIX-ESP-x] bejegyzésekkel):
 
 | Verzió | Változás |
 | --- | --- |
+| **7.19.0** | **BLE-biztonság + OTA-újraindulás.** `[FIX-ESP-66]` **Az OTA-karakterisztika eddig PIN nélkül is mindent elfogadott**: a közelből bárki feltölthetett és telepíttethetett firmware-t, formázhatta vagy törölhette a fájlrendszert. Most ugyanaz az `AUTH:<pin>` kell hozzá (a `ffe1`-en, ugyanabban a kapcsolatban), mint a ventilátor-parancsokhoz; enélkül minden vezérlő-csomagra `0x0F "ERR: AUTH_REQUIRED"` a válasz. **A `sender/ota.py` ezt mostantól automatikusan elküldi** (`--pin`, alapért. `123456`). `[FIX-ESP-67]` **A hibás-PIN zárolás újracsatlakozással kijátszható volt**: bontáskor a számláló és a zárolás is nullázódott. Most csak a zárolás lejárta, sikeres AUTH vagy újraindulás nulláz → legfeljebb 5 próba percenként. `[FIX-ESP-68]` **Sikeres OTA után elmaradhatott az újraindulás**: ha a kliens az eredmény utáni 5 s-on belül bontott, a bontás-kezelő „megszakadt OTA"-nak vette és törölte az ütemezett rebootot → a régi firmware futott tovább. Most a bontás ilyenkor azonnali újraindulást vált ki. |
 | **7.18.0** | `[FIX-ESP-65]` **SPIFFS → LittleFS** a `spiffs` partíción (a partíciós tábla változatlan: a `LittleFS.begin()` alapból ezt a címkét keresi). Indok: **áramszünet-biztos** copy-on-write írás (az eszköz pont brownout/WDT után, bootkor naplóz, és OTA alatt ~0,7 MB-ot stagel), és a SPIFFS ~75–80% telítettség fölötti drasztikus lassulásának elkerülése. A mount kétlépcsős lett: előbb formázás nélkül, és ha nem csatolható, formázás **+ napló** (`[fs] mount failed -> formatted`) — így a váltás egyszeri formázása és egy későbbi fájlrendszer-sérülés is látszik. **Frissítéskor a régi `diag.log` egyszer elveszik.** Ár: +6,6 kB flash, +120 B statikus RAM. |
 | **7.17.0** | **Karbantarthatóság (viselkedés-semleges).** Két **fordítási idejű** védőháló: `static_assert` a **pin-ütközésre** (a `PINS` blokk kézzel karbantartott C3/C6 listája — a C3-on a GPIO20/21 = U0RXD/U0TXD és a GPIO2/8/9 strapping miatt különösen éles), és arra, hogy a **`BUTTON_PIN` képes-e deep sleepből ébreszteni** (`SOC_GPIO_DEEP_SLEEP_WAKE_VALID_GPIO_MASK`) — rossz láb esetén eddig az eszköz egyszerűen nem ébredt volna fel. Duplikációk kiemelése: `fanRelaysOff()` (8 helyen ismételt hármas) és `ledBlink()`/`ledHeartbeat()` (a piros/sárga ág szó szerint ugyanaz volt; `handleLEDs()` ~100 → ~25 sor). Az **OTA opkódok** néven nevezve (`OTA_RX_*` / `OTA_TX_*`, csomagformátummal), `SPIFFS.` → `FLASH.` egységesítés, halott `bootMagic` törölve. **CI:** `--warnings all`, és a build elbukik, ha a sketch sorára esik `warning:` (ez fogta volna meg magától a NimBLE-váltáskor a deprecated `BLE2902`-t). Flash: C3 685 799 → **685 717**, C6 787 842 → **787 760** bájt. |
 | **7.16.2** | `[FIX-ESP-64]` **A watchdog már csak a `loop()`-ot figyeli** (`idle_core_mask = 0`, ami az Arduino gyári beállítása is). Az idle-task bejegyzés nem azt méri, hogy „él-e a program" (azt a `loopTask` bejegyzése teszi), hanem hogy „volt-e a CPU-nak üresjárata"; egymagos chipen ez alig ad pluszt (ha bármi tényleg felzabálja a CPU-t, a `loop()` sem fut, tehát a saját bejegyzésünk amúgy is eldurran), viszont **féloldalassá tette a `performUpdate()` `esp_task_wdt_delete(NULL)` hívását** a hosszú flash-írás alatt, és egy téves pánik `TASK_WDT` reset-okot ad, amit a boot-helyreállítás hibás resetnek tekint → **visszakapcsolhatta volna a görgőt**. Az OTA-leiratkozás így már teljes (nem marad TWDT-bejegyzés, a timer is leáll). |

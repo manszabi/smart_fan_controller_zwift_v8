@@ -34,6 +34,33 @@ ciklusban **örökké várt**. Mostantól az eredményre *vagy* a bontásra vár
 (amelyik előbb jön), és bontáskor `OTA FAILED — az eszköz eredmény nélkül
 bontott` üzenettel kilép.
 
+## PIN-es hitelesítés (`[FIX-22]`, firmware ≥ 7.19.0)
+
+A v7.19.0 firmware (`[FIX-ESP-66]`) az OTA-karakterisztikán **csak sikeres
+`AUTH:<pin>` után** fogad csomagot; enélkül `0x0F "ERR: AUTH_REQUIRED"` a válasz.
+Az `ota.py` ezért a feltöltés előtt a ventilátor-karakterisztikára (`ffe1`) elküldi
+az `AUTH:<pin>`-t, és csak `AUTH_OK` után kezd. A PIN a `--pin` kapcsolóval adható
+meg (alapértelmezés: `123456`, a firmware `BLE_AUTH_PIN`-je):
+
+```bash
+python ota.py "01:23:45:67:89:ab" "firmware.bin" --pin 123456
+```
+
+Windows-on a `run.bat` elején a `PIN` változót állítsd át. Lehetséges üzenetek:
+
+- `AUTH sikertelen: hibas PIN` — rossz `--pin`.
+- `AUTH LEZARVA` — 5 hibás próbálkozás után **60 mp-ig** az eszköz semmilyen PIN-t
+  nem fogad el, és ez **újracsatlakozással sem kerülhető meg** (`[FIX-ESP-67]`).
+  Várj egy percet, és próbáld újra a helyes PIN-nel.
+
+Az új `ota.py` a régebbi (7.9.0–7.18.x) firmware-rel is működik: ott is létezett
+az `AUTH:` parancs, az OTA-csatorna egyszerűen nem kérte.
+
+Mellékesen javítva: sikeres OTA után a 20 s-os „reboot/disconnect" várakozás
+lejártakor Python 3.8–3.10 alatt kivétellel összeomlott a script (`asyncio.TimeoutError`
+≠ `TimeoutError`), és a konzolra nem kódolható karakter (pl. cp852-es Windows-konzol,
+átirányított kimenet) sem dob már hibát.
+
 ## ⚠️ Nincs visszafelé kompatibilitás
 
 A v7.9.0 firmware az **5 byte-os** (CRC nélküli) `0xFC`-t **eldobja**. Tehát:
@@ -46,7 +73,7 @@ Az új firmware első feltöltése USB-n történjen.
 
 ```bash
 pip install bleak
-python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin"
+python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin" --pin 123456
 ```
 
 A feltöltendő fájl a sima **`*.ino.bin`** app-image (0xE9 magic) legyen — lásd a
