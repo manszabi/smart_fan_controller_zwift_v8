@@ -87,7 +87,7 @@
     "command_timeout": 3,          // GATT write timeout (1–30 mp)
     "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb",
     "characteristic_uuid": "0000ffe1-0000-1000-8000-00805f9b34fb",
-    // Alkalmazás szintű PIN kód. null → nincs autentikáció.
+    // Alkalmazás szintű PIN kód. A gyári értéket cseréld le a firmware-ben és a kliensben is. null csak PIN nélküli eszközhöz.
     // Megadható int-ként (123456) vagy string-ként ("012345" ha vezető nulla kell).
     "pin_code": "123456"
   },
@@ -117,7 +117,7 @@
     "zwiftUDP_buffer_seconds": 10,
     "zwiftUDP_minimum_samples": 2,
     "zwiftUDP_buffer_rate_hz": 3,
-    "zwiftUDP_dropout_timeout": 15,
+    "zwiftUDP_dropout_timeout": 15,  // Legyen nagyobb, mint a zwift_api.poll_interval
 
     // --- ANT+ eszköz beállítások ---
     // Device ID: 0 = wildcard (első elérhető eszköz), 1–65535 = specifikus eszköz.

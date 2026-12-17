@@ -346,7 +346,8 @@ def test_settings_dacl_is_owner_only(tmp_path):
     loader.load_settings(str(path))
     assert loader.save_zwift_api_credentials(str(path), "user", "")
     script = """
-    $acl = Get-Acl -LiteralPath $env:CHECK_PATH -ErrorAction Stop
+    $ErrorActionPreference = 'Stop'
+    $acl = [System.IO.File]::GetAccessControl($env:CHECK_PATH)
     $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
     if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
         $rules[0].IdentityReference.Value -ne 'S-1-3-4') { exit 1 }
