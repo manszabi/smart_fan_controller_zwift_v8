@@ -3,7 +3,7 @@
 ESP32-C3/C6 alapú **háromfokozatú ventilátor- és görgővezérlő**, BLE-n keresztül
 irányítható, OTA firmware-frissítéssel, és beépített diagnosztikai naplóval.
 
-**Aktuális firmware verzió:** `7.19.0` (2026-12-15)
+**Aktuális firmware verzió:** `7.20.0` (2026-12-17)
 
 > **Fő relé (`RELAY_MAIN`):** ez a relé kapcsolja a **görgőt ÉS a ventilátor tápját**
 > együtt (egy edzéshez kell a görgő; görgő/táp nélkül a ventilátor haszontalan).
@@ -229,6 +229,13 @@ Sikertelen kísérletek: **5 próbálkozás után 60 mp-es zárolás** (`AUTH_LO
 és a zárolás v7.19.0 óta **bontás után is megmarad** (csak a zárolás lejárta, sikeres AUTH
 vagy újraindulás nullázza), így újracsatlakozással nem kerülhető meg.
 
+A `ROLLER:0` törli a függő fokozatváltást is. A 7.20.0 verzió a kikapcsolási
+parancs végrehajtása után `ROLLER_OFF` értesítést küld. Ez szoftveres visszajelzés,
+a reléérintkezők tényleges helyzetét külön kell ellenőrizni.
+A 12 perces védelem kapcsolat nélküli, aktív automatikus fokozatnál indul,
+hibás reset utáni visszaállításkor is. Kézi módban vagy csak a főrelé
+üzemekor ez az időzítő nem fut.
+
 ### Relé-kapcsolás (break-before-make)
 
 Fokozatváltáskor előbb **lekapcsol minden ventilátor-relé**, majd
@@ -433,7 +440,7 @@ deep sleep belépés, OTA health-check OK — **nem**):
 [relay] 3 STUCK zone=...                          -> beragadt ventilátorrelé (STUCK) → failsafe
 [relay] main stuck!                               -> bootkori relé-önteszt: beragadt fő relé → failsafe
 [ota]   bad magic=0x.. size=...                  -> rossz/sérült firmware fájl
-[ota]   crc retry part=... try=...               -> OTA part CRC-hiba, újraküldés
+[ota] crc retry                                 -> OTA part CRC-hiba, újraküldés
 ```
 
 **`[ver]` — sticky firmware-verzió sor:** a napló **első sora** mindig a stabil
@@ -459,6 +466,11 @@ A frissítés a dedikált OTA BLE szolgáltatáson keresztül történik. Védel
   következő part kérése csak CRC-OK + sikeres írás után megy ki.
   ⚠️ **Nincs visszafelé kompatibilitás**: a régi (CRC nélküli) küldő nem támogatott.
   A hozzá tartozó CRC-s küldő ebben a repóban van: **[`sender/ota.py`](sender/)**.
+- **Megszakított átvitel (7.20.0)** – a kimeneteket előbb kapcsold ki, a
+  PC-s vezérlőt zárd be. A BLE-kezelő csak sorba állítja a kereteket.
+  A főciklus kezeli a puffert és az ideiglenes fájlt. Bontás, 30 másodpercnyi
+  elakadás, telt sor vagy íráshiba esetén megszakítja az átvitelt. A már
+  megkezdett flash-telepítést a kapcsolat megszakadása nem szakítja félbe.
 - **PIN-védett OTA** (`[FIX-ESP-66]`, 7.19.0): az OTA-karakterisztika csak sikeres
   `AUTH:<pin>` után fogad vezérlő-csomagot (BEGIN/méret/part-vége/törlés/formázás);
   enélkül `0x0F "ERR: AUTH_REQUIRED"`. Az `ota.py` az OTA előtt automatikusan
@@ -566,24 +578,25 @@ partícióval. A pinkiosztást a firmware a cél-chip szerint automatikusan vál
 > A forrás **mindkét stackkel** fordul (a fenti feltétel a NimBLE hiányát nézi), a CI
 > viszont a 3.3.11-et fordítja.
 
-**Claude Code on the web:** az eredeti firmware-repóban a toolchaint egy
-`.claude/hooks/session-start.sh` SessionStart hook telepítette; ebbe a
-másolatba (`smart_fan_controller_zwift_v8/esp32_firmware`) a hook és a firmware-CI
-**nem** került át — itt a lenti „Manuálisan" lépésekkel kell telepíteni. Fordítás:
+A firmware könyvtárából futtasd a parancsokat. Az Arduino CLI telepítése után
+az ESP32 indexet egyszer kell hozzáadni.
 
 ```bash
-./build.sh                 # fordítás C3-ra (alapértelmezett)
-TARGET=c6 ./build.sh       # fordítás C6-ra (XIAO_ESP32C6)
-./build.sh --clean         # tiszta build
-```
-
-**Manuálisan (arduino-cli):**
-
-```bash
+arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+arduino-cli core update-index
 arduino-cli core install esp32:esp32@3.3.11
-arduino-cli lib install OneButton          # vagy GitHubról, ha a registry nem elérhető
-./build.sh                 # vagy: TARGET=c6 ./build.sh
+arduino-cli lib install OneButton@2.6.1
+TARGET=c3 ./build.sh
+TARGET=c6 ./build.sh
 ```
+
+A szkript célonként külön sketch-et készít a `build/c3` és `build/c6` alatt,
+így a repó könyvtárneve tetszőleges lehet. A saját `partitions.csv` a sketch
+mellé kerül. A szkript ellenőrzi a fordításhoz ténylegesen használt táblát
+és az 1 376 256 bájtos alkalmazáskorlátot. Tiszta fordításhoz add meg a
+`--clean` kapcsolót. OTA-hoz a saját lapkádhoz készült
+`build/<cél>/bin/FanController_OTA_debug.ino.bin` fájlt használd.
+A régi, verziókezelt `build/esp32.esp32.*` állományok korábbi kiadásokhoz tartoznak.
 
 > **Soros (Serial) napló:** a firmwarenek három, egymástól független debug-csatornája
 > van a forrás elején: `DEBUG` (ventilátorvezérlő), `OTA_DEBUG` (OTA-átvitel) és
@@ -591,13 +604,6 @@ arduino-cli lib install OneButton          # vagy GitHubról, ha a registry nem 
 > **legalább az egyik** be van kapcsolva (`SERIAL_ENABLED`). Ha mindhárom `0`, a Serial
 > el sem indul és semmilyen kiírás nincs (a debug-mentes build ~11 KB-tal kisebb).
 > Alapból mindhárom `0` (release build, Serial ki).
->
-> A build a `build.partitions=partitions_custom` és `upload.maximum_size=1376256`
-> (az `app0` mérete, 0x150000) build-property-kkel fordít. Méret a **3.3.11**-es
-> core-ral (NimBLE): **C3 ≈ 49%** (≈686 KB), **C6 ≈ 57%** (≈788 KB) az 1.375 MB-os
-> app partícióból (a C6 a bővebb rádió-stack — Wi‑Fi 6 / BLE 5 / 802.15.4 — miatt
-> nagyobb). A 3.1.x Bluedroid stackkel ez még ≈83% / ≈89% volt. Feltöltéshez a
-> XIAO bootloader-gomb + soros port kell (a webes környezet csak fordít, nem flashel).
 
 ---
 
@@ -624,6 +630,7 @@ A teljes, részletes változás-napló ([MOD-x] / [FIX-ESP-x] bejegyzésekkel):
 
 | Verzió | Változás |
 | --- | --- |
+| **7.20.0** | Visszaállított fokozat időzítése, `ROLLER_OFF`, soros OTA-feldolgozás, időkorlát, hibakódok és hordozható C3/C6 build. |
 | **7.19.0** | **BLE-biztonság + OTA-újraindulás.** `[FIX-ESP-66]` **Az OTA-karakterisztika eddig PIN nélkül is mindent elfogadott**: a közelből bárki feltölthetett és telepíttethetett firmware-t, formázhatta vagy törölhette a fájlrendszert. Most ugyanaz az `AUTH:<pin>` kell hozzá (a `ffe1`-en, ugyanabban a kapcsolatban), mint a ventilátor-parancsokhoz; enélkül minden vezérlő-csomagra `0x0F "ERR: AUTH_REQUIRED"` a válasz. **A `sender/ota.py` ezt mostantól automatikusan elküldi** (`--pin`, alapért. `123456`). `[FIX-ESP-67]` **A hibás-PIN zárolás újracsatlakozással kijátszható volt**: bontáskor a számláló és a zárolás is nullázódott. Most csak a zárolás lejárta, sikeres AUTH vagy újraindulás nulláz → legfeljebb 5 próba percenként. `[FIX-ESP-68]` **Sikeres OTA után elmaradhatott az újraindulás**: ha a kliens az eredmény utáni 5 s-on belül bontott, a bontás-kezelő „megszakadt OTA"-nak vette és törölte az ütemezett rebootot → a régi firmware futott tovább. Most a bontás ilyenkor azonnali újraindulást vált ki. |
 | **7.18.0** | `[FIX-ESP-65]` **SPIFFS → LittleFS** a `spiffs` partíción (a partíciós tábla változatlan: a `LittleFS.begin()` alapból ezt a címkét keresi). Indok: **áramszünet-biztos** copy-on-write írás (az eszköz pont brownout/WDT után, bootkor naplóz, és OTA alatt ~0,7 MB-ot stagel), és a SPIFFS ~75–80% telítettség fölötti drasztikus lassulásának elkerülése. A mount kétlépcsős lett: előbb formázás nélkül, és ha nem csatolható, formázás **+ napló** (`[fs] mount failed -> formatted`) — így a váltás egyszeri formázása és egy későbbi fájlrendszer-sérülés is látszik. **Frissítéskor a régi `diag.log` egyszer elveszik.** Ár: +6,6 kB flash, +120 B statikus RAM. |
 | **7.17.0** | **Karbantarthatóság (viselkedés-semleges).** Két **fordítási idejű** védőháló: `static_assert` a **pin-ütközésre** (a `PINS` blokk kézzel karbantartott C3/C6 listája — a C3-on a GPIO20/21 = U0RXD/U0TXD és a GPIO2/8/9 strapping miatt különösen éles), és arra, hogy a **`BUTTON_PIN` képes-e deep sleepből ébreszteni** (`SOC_GPIO_DEEP_SLEEP_WAKE_VALID_GPIO_MASK`) — rossz láb esetén eddig az eszköz egyszerűen nem ébredt volna fel. Duplikációk kiemelése: `fanRelaysOff()` (8 helyen ismételt hármas) és `ledBlink()`/`ledHeartbeat()` (a piros/sárga ág szó szerint ugyanaz volt; `handleLEDs()` ~100 → ~25 sor). Az **OTA opkódok** néven nevezve (`OTA_RX_*` / `OTA_TX_*`, csomagformátummal), `SPIFFS.` → `FLASH.` egységesítés, halott `bootMagic` törölve. **CI:** `--warnings all`, és a build elbukik, ha a sketch sorára esik `warning:` (ez fogta volna meg magától a NimBLE-váltáskor a deprecated `BLE2902`-t). Flash: C3 685 799 → **685 717**, C6 787 842 → **787 760** bájt. |

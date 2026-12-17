@@ -640,3 +640,9 @@ Az `ota.py` szimulált eszközzel tesztelve (helyes / hibás PIN, zárolás, AUT
 *Ellenőrzés: mindkét cél `--warnings all` mellett hiba- és figyelmeztetés-mentesen fordul
 `esp32:esp32@3.3.11` alatt.*
 
+## v7.20.0 — 2026-12-17
+
+- A visszaállított aktív automatikus fokozat első BLE-kapcsolat nélkül is elindítja a 12 perces védelmet. A `ROLLER:0` feldolgozását `ROLLER_OFF` jelzi.
+- A főciklus a BLE-sorból olvassa a csomagokat. A puffert és a fájlt kizárólag itt kezeli. Az OTA indításához kikapcsolt kimenetek szükségesek.
+- A méret, sorrend, CRC és fájlírás ellenőrzött. Az elakadt átvitel 30 másodperc után megszakad. A Python-küldő hibakóddal jelzi a sikertelen vagy igazolatlan frissítést.
+- A `build.sh` külön sketch-et és bináris könyvtárat készít C3 és C6 célra.

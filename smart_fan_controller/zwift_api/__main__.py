@@ -30,6 +30,7 @@ from typing import Any, TypeVar
 import requests
 
 from smart_fan_controller.config import ZwiftApiConfig, load_settings
+from smart_fan_controller.config.paths import resolve_settings_path
 from smart_fan_controller.config.loader import save_zwift_api_credentials
 from smart_fan_controller.config.schemas import MIN_ZWIFT_POLL_INTERVAL
 from smart_fan_controller.credstore import read_password, target_name, write_password
@@ -88,16 +89,6 @@ def _retry_transient(func: Callable[[], _T]) -> _T:
             attempt += 1
 
 
-def _default_settings_path() -> str:
-    """Default path of settings.json when no --settings is given."""
-    base = (
-        os.path.dirname(os.path.abspath(sys.executable))
-        if getattr(sys, "frozen", False)
-        else os.getcwd()
-    )
-    return os.path.join(base, "settings.json")
-
-
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -109,7 +100,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--settings",
         default=None,
         metavar="PATH",
-        help="A settings.json elérési útja (alapértelmezett: a program könyvtárában)",
+        help="A settings.json elérési útja",
     )
     parser.add_argument("--username", default="", help="Zwift username / e-mail")
     parser.add_argument("--password", default="", help="Zwift password")
@@ -233,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    settings_path = args.settings or _default_settings_path()
+    settings_path = resolve_settings_path(args.settings)
     # The default directory of the log files is the settings.json folder.
     logsetup.set_base_dir(os.path.dirname(os.path.abspath(settings_path)))
 

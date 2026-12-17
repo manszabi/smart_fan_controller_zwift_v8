@@ -9,6 +9,7 @@ from os import path
 import argparse
 import asyncio
 import math
+import struct
 import sys
 import re
 import zlib  # per-part CRC32 (zlib.crc32, egyezik a firmware crc32_zlib-jével)
@@ -31,29 +32,10 @@ AUTH_TIMEOUT = 5.0
 PART = 16000
 MTU = 100
 
-DEBUG = False
+PROGRESS_TIMEOUT = 30.0
+INSTALL_TIMEOUT = 90.0
+MAX_RETRIES = 5
 
-ota_done = False
-ota_success = False  # [FIX-20] a 0x0F eredmény "OTA done"-t jelzett-e (siker)
-clt = None
-fileBytes = None
-total = 0
-
-def get_bytes_from_file(filename):
-    print("Reading from: ", filename)
-    with open(filename, "rb") as f:
-        return f.read()
-
-async def scan_devices():
-    print("Scanning for BLE devices (10s)...")
-    devices = await BleakScanner.discover(timeout=10.0)
-    if not devices:
-        print("No BLE devices found.")
-    else:
-        print(f"Found {len(devices)} device(s):")
-        for d in devices:
-            print(f"  {d.address}  {d.name or '(no name)'}")
-    print()
 
 async def authenticate(client: BleakClient, pin: str) -> bool:
     """[FIX-22] AUTH:<pin> a ffe1-en; True, ha AUTH_OK jott. A firmware 7.19.0 ota
@@ -69,11 +51,15 @@ async def authenticate(client: BleakClient, pin: str) -> bool:
 
     await client.start_notify(FAN_CHAR_UUID, on_fan_notify)
     try:
-        await client.write_gatt_char(FAN_CHAR_UUID, f"AUTH:{pin}".encode(), response=True)
+        await client.write_gatt_char(
+            FAN_CHAR_UUID, f"AUTH:{pin}".encode(), response=True
+        )
         try:
             await asyncio.wait_for(got.wait(), timeout=AUTH_TIMEOUT)
         except asyncio.TimeoutError:
-            print("AUTH timeout: nincs valasz a ffe1 karakterisztikan (hatotav? masik kliens csatlakozva?).")
+            print(
+                "AUTH timeout: nincs valasz a ffe1 karakterisztikan (hatotav? masik kliens csatlakozva?)."
+            )
             return False
     finally:
         try:
@@ -85,196 +71,153 @@ async def authenticate(client: BleakClient, pin: str) -> bool:
         print("AUTH OK")
         return True
     if reply["v"] == "AUTH_LOCKED":
-        print("AUTH LEZARVA: tul sok hibas PIN — varj 60 mp-et, majd probald ujra a HELYES PIN-nel.")
+        print(
+            "AUTH LEZARVA: tul sok hibas PIN — varj 60 mp-et, majd probald ujra a HELYES PIN-nel."
+        )
     else:
         print("AUTH sikertelen: hibas PIN (--pin).")
     return False
 
 
-async def start_ota(ble_address: str, file_name: str, pin: str = DEFAULT_PIN):
+async def write_frame(client, frame, response):
+    await asyncio.wait_for(
+        client.write_gatt_char(UART_RX_CHAR_UUID, frame, response=response),
+        PROGRESS_TIMEOUT,
+    )
+
+
+async def send_part(client, image, position):
+    part = image[position * PART : (position + 1) * PART]
+    for index, offset in enumerate(range(0, len(part), MTU)):
+        frame = bytes([0xFB, index]) + part[offset : offset + MTU]
+        await write_frame(client, frame, False)
+    crc = zlib.crc32(part) & 0xFFFFFFFF
+    await write_frame(
+        client, struct.pack(">BHHI", 0xFC, len(part), position, crc), True
+    )
+
+
+async def transfer(client, image, events):
+    """One consumer serializes requests, retries and final status."""
+    total = math.ceil(len(image) / PART)
+    await write_frame(client, bytes([0xFD]), True)
+    await write_frame(client, struct.pack(">BI", 0xFE, len(image)), True)
+    await write_frame(client, struct.pack(">BHH", 0xFF, total, MTU), True)
+    last = -1
+    retries = 0
+    installing = False
+    while True:
+        timeout = INSTALL_TIMEOUT if installing else PROGRESS_TIMEOUT
+        data = await asyncio.wait_for(events.get(), timeout)
+        if data is None:
+            raise ConnectionError("Az eszköz eredmény nélkül bontott.")
+        if data[:1] == b"\x0f":
+            message = data[1:].decode("utf-8", "replace")
+            print("OTA result", message)
+            return (
+                last == total - 1
+                and "OTA done" in message.splitlines()
+                and not any(
+                    word in message for word in ("ERR", "FAILED", "Not finished")
+                )
+            )
+        if installing or len(data) != 3:
+            raise ValueError("Érvénytelen OTA válasz")
+        position = int.from_bytes(data[1:], "big")
+        if data[0] == 0xF2 and last == total - 1 and position == total:
+            installing = True
+            print("Telepítés folyamatban")
+            continue
+        if data[0] != 0xF1 or position >= total or position not in (last, last + 1):
+            raise ValueError("Érvénytelen OTA rész sorszám")
+        retries = retries + 1 if position == last else 0
+        if retries > MAX_RETRIES:
+            raise RuntimeError("Túl sok OTA újraküldés")
+        await send_part(client, image, position)
+        last = position
+        print(
+            f"\r{last + 1}/{total} rész elküldve",
+            end="\n" if last + 1 == total else "",
+            flush=True,
+        )
+
+
+async def start_ota(ble_address: str, file_name: str, pin: str = DEFAULT_PIN) -> bool:
+    with open(file_name, "rb") as f:
+        image = f.read()
+    if not image.startswith(b"\xe9") or len(image) > 0x150000:
+        raise ValueError("Érvénytelen vagy túl nagy alkalmazásfájl")
     device = await BleakScanner.find_device_by_address(ble_address, timeout=20.0)
-    disconnected_event = asyncio.Event()
-    # [FIX-21] Az OTA-eredmeny (0x0F) jelzese - a regi `while not ota_done: sleep()`
-    # ciklus orokre lefagyott, ha az eszkoz kozben bontott (reset, aramszunet,
-    # hatotav), mert eredmeny-csomag soha nem jott.
-    result_event = asyncio.Event()
-
-    def handle_disconnect(_: BleakClient):
-        print(": Device disconnected")
-        disconnected_event.set()
-
-    async def handle_rx(_: int, data: bytearray):
-        if DEBUG:
-            print(f"RX: {data.hex()}")
-
-        if data[0] == 0xF1:
-            nxt = int.from_bytes(bytearray([data[1], data[2]]), "big")
-            await send_part(nxt, fileBytes, clt)
-            printProgressBar(nxt + 1, total, prefix='Progress:', suffix='Complete', length=50)
-            if nxt + 1 == total:
-                await asyncio.sleep(0.5)
-
-        if data[0] == 0xF2:
-            print("Installing firmware")
-
-        if data[0] == 0x0F:
-            result = bytearray(data[1:])
-            msg = str(result, 'utf-8')
-            print("OTA result: ", msg)
-            global ota_done, ota_success
-            ota_success = ("OTA done" in msg) and ("FAILED" not in msg) and ("Not finished" not in msg)
-            ota_done = True
-            result_event.set()
-
-    def printProgressBar(iteration, total, prefix='', suffix='', decimals=1, length=100, fill='█', printEnd="\r"):
-        """
-        Call in a loop to create terminal progress bar
-        @params:
-            iteration   - Required  : current iteration (Int)
-            total       - Required  : total iterations (Int)
-            prefix      - Optional  : prefix string (Str)
-            suffix      - Optional  : suffix string (Str)
-            decimals    - Optional  : positive number of decimals in percent complete (Int)
-            length      - Optional  : character length of bar (Int)
-            fill        - Optional  : bar fill character (Str)
-            printEnd    - Optional  : end character (e.g. "\r", "\r\n") (Str)
-        """
-        percent = ("{0:." + str(decimals) + "f}").format(100 * (iteration / float(total)))
-        filledLength = int(length * iteration // total)
-        bar = fill * filledLength + '-' * (length - filledLength)
-        print(f'\r{prefix} |{bar}| {percent}% {suffix}', end=printEnd)
-        if iteration == total:
-            print()
-
-    async def send_part(position: int, data: bytearray, client: BleakClient):
-        start = position * PART
-        end_pos = (position + 1) * PART
-        if len(data) < end_pos:
-            end_pos = len(data)
-        chunk_size = end_pos - start
-        full_chunks = chunk_size // MTU
-        for i in range(full_chunks):
-            toSend = bytearray([0xFB, i])
-            toSend += data[(position * PART) + (MTU * i):(position * PART) + (MTU * i) + MTU]
-            await send_data(client, toSend, False)
-        remainder = chunk_size % MTU
-        if remainder != 0:
-            toSend = bytearray([0xFB, full_chunks])
-            toSend += data[(position * PART) + (MTU * full_chunks):(position * PART) + (MTU * full_chunks) + remainder]
-            await send_data(client, toSend, False)
-        part_data = data[start:end_pos]
-        crc = zlib.crc32(part_data) & 0xFFFFFFFF
-        update = bytearray([
-            0xFC,
-            (chunk_size >> 8) & 0xFF,
-            chunk_size & 0xFF,
-            (position >> 8) & 0xFF,
-            position & 0xFF,
-            (crc >> 24) & 0xFF,
-            (crc >> 16) & 0xFF,
-            (crc >> 8) & 0xFF,
-            crc & 0xFF,
-        ])
-        await send_data(client, update, True)
-
-    async def send_data(client: BleakClient, data: bytearray, response: bool):
-        await client.write_gatt_char(UART_RX_CHAR_UUID, data, response)
-
     if not device:
-        print("-----------Failed--------------")
-        print(f"Device with address {ble_address} could not be found.")
-        return
+        raise ConnectionError("Az eszköz nem található")
+    events = asyncio.Queue()
+    disconnected = asyncio.Event()
 
-    async with BleakClient(device, disconnected_callback=handle_disconnect) as client:
-        global fileBytes
-        fileBytes = get_bytes_from_file(file_name)
-        global clt
-        clt = client
-        fileParts = math.ceil(len(fileBytes) / PART)
-        fileLen = len(fileBytes)
-        global total
-        total = fileParts
+    def on_disconnect(_client):
+        disconnected.set()
+        events.put_nowait(None)
 
-        if not await authenticate(client, pin):
-            print("-----------OTA FAILED — AUTH nelkul az eszkoz nem fogad frissitest--------------")
-            return
+    def notify(_handle, data):
+        if data[:1] != b"\xef":  # informational flash capacity, not progress
+            events.put_nowait(bytes(data))
 
-        await client.start_notify(UART_TX_CHAR_UUID, handle_rx)
+    async with BleakClient(
+        device, disconnected_callback=on_disconnect, timeout=20.0
+    ) as client:
+        if not await asyncio.wait_for(authenticate(client, pin), AUTH_TIMEOUT * 3):
+            return False
+        await asyncio.wait_for(
+            client.start_notify(UART_TX_CHAR_UUID, notify), PROGRESS_TIMEOUT
+        )
+        if not await transfer(client, image, events):
+            return False
+        await asyncio.wait_for(disconnected.wait(), 20.0)
+        return True
 
-        await asyncio.sleep(2.0)
-
-        await send_data(client, bytearray([0xFD]), True)
-
-        fileSize = bytearray([
-            0xFE,
-            (fileLen >> 24) & 0xFF,
-            (fileLen >> 16) & 0xFF,
-            (fileLen >> 8) & 0xFF,
-            fileLen & 0xFF,
-        ])
-        await send_data(client, fileSize, False)
-        otaInfo = bytearray([0xFF, fileParts >> 8, fileParts & 0xFF, MTU >> 8, MTU & 0xFF])
-        await send_data(client, otaInfo, False)
-
-        # Eredmenyre VAGY bontasra varunk - amelyik elobb jon
-        result_wait = asyncio.create_task(result_event.wait())
-        disc_wait = asyncio.create_task(disconnected_event.wait())
-        await asyncio.wait({result_wait, disc_wait}, return_when=asyncio.FIRST_COMPLETED)
-        for t in (result_wait, disc_wait):
-            t.cancel()
-
-        if not ota_done:
-            print("\n-----------OTA FAILED — az eszköz eredmény nélkül bontott--------------")
-        elif ota_success:
-            print("Waiting for reboot/disconnect... ", end="", flush=True)
-            try:
-                await asyncio.wait_for(disconnected_event.wait(), timeout=20.0)
-                print("\n-----------Complete--------------")
-            except asyncio.TimeoutError:  # [FIX-22] Py 3.8–3.10: NEM azonos a beepitett TimeoutError-ral
-                print("\n(timeout: nincs disconnect 20s alatt — ellenőrizd az eszközt)")
-        else:
-            print("-----------OTA FAILED — lásd a fenti 'OTA result'-ot--------------")
 
 def isValidAddress(address):
     mac_regex = re.compile(r"^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$")
-    uuid_regex = re.compile(r"^[{]?[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}]?$")
+    uuid_regex = re.compile(
+        r"^[{]?[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}]?$"
+    )
 
     if address is None:
         return False
 
     return bool(mac_regex.match(address)) or bool(uuid_regex.match(address))
 
-if __name__ == "__main__":
-    # [FIX-22] Windows-konzol (cp852/cp1252) vagy atiranyitott kimenet: a nem kodolhato
-    # karakter (pl. a progress bar '█') ne dobjon UnicodeEncodeError-t.
-    for _stream in (sys.stdout, sys.stderr):
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
         try:
-            _stream.reconfigure(errors="replace")
+            stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
     print(header)
+    ap = argparse.ArgumentParser(description="BLE OTA küldő (FanController)")
+    ap.add_argument("address", help="BLE cím")
+    ap.add_argument("file", help="firmware .bin")
+    ap.add_argument("--pin", default=DEFAULT_PIN, help="BLE AUTH PIN")
+    args = ap.parse_args(argv)
+    if not isValidAddress(args.address):
+        print("Invalid Address", args.address)
+        return 2
+    if not path.isfile(args.file):
+        print("File not found", args.file)
+        return 2
     try:
-        ap = argparse.ArgumentParser(description="BLE OTA kuldo (FanController_OTA_debug)")
-        ap.add_argument("address", nargs="?", help='BLE cim, pl. "01:23:45:67:89:ab"')
-        ap.add_argument("file", nargs="?", help="firmware .bin")
-        ap.add_argument("--pin", default=DEFAULT_PIN, help=f"BLE AUTH PIN (alapert: {DEFAULT_PIN})")
-        args = ap.parse_args()
-        if args.address and args.file:
-            print("Trying to start OTA update")
-            if isValidAddress(args.address) and path.exists(args.file):
-                if DEBUG:
-                    asyncio.run(scan_devices())
-                asyncio.run(start_ota(args.address, args.file, args.pin))
-            else:
-                if not isValidAddress(args.address):
-                    print("Invalid Address: ", args.address)
-                if not path.exists(args.file):
-                    print("File not found: ", args.file)
-        else:
-            print("Specify the device address and firmware file")
-            print(">python ota.py \"01:23:45:67:89:ab\" \"firmware.bin\" [--pin 123456]")
-    finally:
-        try:
-            input("\nNyomj ENTER-t az ablak bezárásához...")
-        except (EOFError, KeyboardInterrupt):
-            pass
+        if asyncio.run(start_ota(args.address, args.file, args.pin)):
+            print("OTA kész, az eszköz bontott.")
+            return 0
+    except asyncio.TimeoutError:
+        print("Időtúllépés. Ellenőrizd a futó verziót újrapróbálkozás előtt.")
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"OTA hiba ({type(exc).__name__})")
+    print("OTA sikertelen vagy nincs visszaigazolás.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

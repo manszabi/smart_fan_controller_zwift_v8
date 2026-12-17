@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import sys
+import tempfile
 import wave
 
 user_logger = logging.getLogger("user")
@@ -48,16 +49,8 @@ def resolve_log_dir(
 
     try:
         os.makedirs(log_directory, exist_ok=True)
-        # Writability test
-        test_file = os.path.join(log_directory, ".log_write_test")
-        with open(test_file, "w") as f:
-            f.write("test")
-        # Removing the probe is best effort: a failed cleanup (e.g. a
-        # locking AV scanner) does not mean the directory is unwritable –
-        # it must not send us to the fallback
-        try:
-            os.remove(test_file)
-        except OSError:
+        # Avoid truncating a pre-existing file or racing a second process.
+        with tempfile.TemporaryFile(dir=log_directory):
             pass
         return log_directory
     except OSError:

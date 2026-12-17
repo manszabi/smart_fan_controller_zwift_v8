@@ -565,7 +565,7 @@ class TestShutdownStopsTheFan:
                     pass
 
             asyncio.run(scenario())
-            assert calls == ["LEVEL:0", "ROLLER:0", "disconnect"], calls
+            assert calls == ["ROLLER:0", "LEVEL:0", "disconnect"], calls
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

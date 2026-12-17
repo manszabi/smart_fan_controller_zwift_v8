@@ -441,6 +441,8 @@ class BLEFanOutputController:
         self._retry_count: int = 0
         self._retry_reset_time: float | None = None
         self._auth_failed: bool = False
+        self._locked_until = 0.0
+        self.off_confirmed = asyncio.Event()
         self.last_sent_time: float = 0.0
         # Most recently requested zone – the timed background reconnect
         # sends it after a successful reconnect (even without a new command).
@@ -586,12 +588,13 @@ class BLEFanOutputController:
 
         try:
             client = self._client
+            if self._auth_failed or time.monotonic() < self._locked_until:
+                return False
             if client and client.is_connected:
-                # The client is already connected (e.g. from an earlier,
-                # interrupted attempt) – sync the state flag too, otherwise
-                # zone sending would skip forever.
-                self.is_connected = True
-                return True
+                if self.is_connected:
+                    return True
+                # A partially completed connection has no verified session.
+                await self.disconnect()
 
             client = BleakClient(
                 self._device_address,
@@ -600,6 +603,7 @@ class BLEFanOutputController:
             )
             self._client = client
 
+            self.off_confirmed.clear()
             await client.connect()
 
             # Print the GATT characteristic UUIDs after connecting (the
@@ -611,112 +615,61 @@ class BLEFanOutputController:
             if self.pin_code is not None:
                 ok = await self._authenticate()
                 if not ok:
-                    # The established link must not stay open: disconnect and
-                    # release the client, otherwise the connection gets
-                    # "stuck" (physically alive but seen as OFFLINE).
-                    try:
-                        await asyncio.wait_for(
-                            client.disconnect(), timeout=self.DISCONNECT_TIMEOUT
-                        )
-                    except Exception as exc:
-                        logger.debug(f"BLE disconnect hiba AUTH-bukás után: {exc}")
-                    self._client = None
-                    self.is_connected = False
+                    await self.disconnect()
                     return False
 
+            if not await self._write_raw("ROLLER:1"):
+                await self.disconnect()
+                return False
             self.is_connected = True
             self._retry_count = 0
             self._retry_reset_time = None
             self.last_sent = None
             user_logger.info(f"✓ BLE Fan csatlakozva: {self._device_address}")
-            try:
-                await self._write_raw("ROLLER:1")
-                user_logger.info("✓ ROLLER:1 elküldve")
-            except Exception as exc:
-                logger.warning(f"ROLLER:1 küldési hiba: {exc}")
             return True
 
         except Exception as exc:
             user_logger.warning(f"⚠ BLE Fan csatlakozási hiba: {exc}")
-            self.is_connected = False
-            self._client = None
+            await self.disconnect()
             return False
 
     async def _authenticate(self) -> bool:
-        """Application-level BLE PIN authentication.
-
-        Returns:
-            True when authentication succeeded (also continues on timeout).
-        """
+        """Require an explicit AUTH_OK. Keep notifications for shutdown ACKs."""
         client = self._client
         if client is None:
-            logger.error("BLE AUTH hiba: nincs aktív BLE kliens")
             return False
+        reply = asyncio.get_running_loop().create_future()
+
+        def notified(_sender: Any, data: bytes) -> None:
+            if client is not self._client:
+                return
+            if not reply.done():
+                reply.set_result(bytes(data))
+            elif data == b"ROLLER_OFF":
+                self.off_confirmed.set()
 
         try:
-            auth_event = asyncio.Event()
-            auth_result: list[str] = [""]
-
-            def _notify_cb(sender: Any, data: bytes) -> None:
-                auth_result[0] = data.decode("utf-8", errors="replace").strip()
-                auth_event.set()
-
-            await client.start_notify(self.characteristic_uuid, _notify_cb)
-            try:
-                try:
-                    await asyncio.wait_for(
-                        client.write_gatt_char(
-                            self.characteristic_uuid,
-                            f"AUTH:{self.pin_code}".encode("utf-8"),
-                        ),
-                        timeout=self.command_timeout,
-                    )
-                except TimeoutError:
-                    logger.error("BLE AUTH write timeout")
-                    return False
-
-                try:
-                    await asyncio.wait_for(
-                        auth_event.wait(),
-                        timeout=self.command_timeout,
-                    )
-                except TimeoutError:
-                    logger.warning(
-                        "BLE AUTH válasz timeout - folytatás autentikáció nélkül"
-                    )
-                    return True
-
-                resp: str = auth_result[0]
-                if not resp:
-                    logger.error("BLE AUTH: üres válasz")
-                    return False
-                if resp == "AUTH_OK":
-                    user_logger.info("✓ BLE Fan PIN autentikáció sikeres")
-                    return True
-                if resp in ("AUTH_FAIL", "AUTH_LOCKED"):
-                    logger.error(
-                        f"BLE AUTH sikertelen: {resp} - ellenorizd a pin_code erteket!"
-                    )
-                    user_logger.warning(f"✗ BLE PIN hiba ({resp}): helytelen pin_code! Javítsd a settings.json-ban.")
-                    self._auth_failed = True
-                    try:
-                        await client.disconnect()
-                    except Exception as exc:
-                        logger.debug(f"BLE disconnect hiba PIN fail után: {exc}")
-                    return False
-
-                logger.warning(f"BLE AUTH ismeretlen válasz: {resp} - folytatás")
-                return True
-
-            finally:
-                try:
-                    await client.stop_notify(self.characteristic_uuid)
-                except Exception as exc:
-                    logger.debug(f"BLE stop_notify hiba: {exc}")
-
+            async with asyncio.timeout(self.command_timeout):
+                await client.start_notify(self.characteristic_uuid, notified)
+                await client.write_gatt_char(
+                    self.characteristic_uuid, f"AUTH:{self.pin_code}".encode(), response=True,
+                )
+            resp = await asyncio.wait_for(reply, self.command_timeout)
         except Exception as exc:
-            logger.error(f"BLE AUTH hiba: {exc}")
+            logger.warning("BLE AUTH nem sikerült (%s)", type(exc).__name__)
             return False
+        if resp == b"AUTH_OK":
+            user_logger.info("✓ BLE Fan PIN autentikáció sikeres")
+            return True
+        if resp == b"AUTH_LOCKED":
+            self._locked_until = time.monotonic() + 60
+            user_logger.warning("BLE AUTH zárolva, újrapróbálkozás 60 s múlva.")
+        elif resp == b"AUTH_FAIL":
+            self._auth_failed = True
+            user_logger.warning("BLE PIN hiba. Ellenőrizd a pin_code beállítást.")
+        else:
+            logger.warning("Ismeretlen BLE AUTH válasz, kapcsolat bontása")
+        return False
 
     def _on_disconnect(self, client: Any) -> None:
         """Callback for an unexpected BLE disconnect.
@@ -727,16 +680,18 @@ class BLEFanOutputController:
         """
         loop = self._loop
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(self._handle_disconnect)
+            loop.call_soon_threadsafe(self._handle_disconnect, client)
         else:
-            self._handle_disconnect()
+            self._handle_disconnect(client)
 
-    def _handle_disconnect(self) -> None:
+    def _handle_disconnect(self, client: Any = None) -> None:
         """Disconnect state change – to be called on the asyncio event loop.
 
         Only a real (connected → dropped) transition alerts: intentional
         disconnects (shutdown, PIN failure, post-write-timeout cleanup)
         clear the is_connected flag first, so they stay silent."""
+        if client is not None and client is not self._client:
+            return
         if self.is_connected:
             user_logger.warning("⚠ BLE Fan kapcsolat megszakadt")
         self.is_connected = False
@@ -792,6 +747,8 @@ class BLEFanOutputController:
         """
         now = time.monotonic()
 
+        if now < self._locked_until:
+            return False
         if self._retry_reset_time is not None:
             elapsed = now - self._retry_reset_time
             if elapsed >= self.RETRY_RESET_SECONDS:
@@ -854,65 +811,33 @@ class BLEFanOutputController:
                     while self.is_connected and self.last_sent != self._desired_zone:
                         await self._write_level(self._desired_zone)
 
-    async def _write_level(self, zone: int) -> None:
-        """Write a LEVEL:N command to the BLE GATT characteristic.
+    async def _write_level(self, zone: int) -> bool:
+        """Track GATT delivery independently of physical relay state."""
+        if not await self._write_raw(f"LEVEL:{zone}"):
+            await self.disconnect()
+            return False
+        self.last_sent = zone
+        self.last_sent_time = time.monotonic()
+        return True
 
-        Args:
-            zone: Fan zone level (0–3).
-        """
+    async def _write_raw(self, command: str) -> bool:
+        """Return True only when the remote GATT server acknowledged the write."""
         client = self._client
         if client is None or not client.is_connected:
             self.is_connected = False
-            self._client = None
-            return
-
-        try:
-            msg = f"LEVEL:{zone}"
-            await asyncio.wait_for(
-                client.write_gatt_char(
-                    self.characteristic_uuid,
-                    msg.encode("utf-8"),
-                ),
-                timeout=self.command_timeout,
-            )
-            self.last_sent = zone
-            self.last_sent_time = time.monotonic()
-            logger.info(f"BLE Fan parancs elküldve: {msg}")
-
-        except TimeoutError:
-            user_logger.warning(f"⚠ BLE Fan parancs küldés timeout ({self.command_timeout}s)")
-            self.is_connected = False
-            try:
-                await client.disconnect()
-            except Exception as exc:
-                logger.debug(f"BLE disconnect hiba timeout után: {exc}")
-            self._client = None
-
-        except Exception as exc:
-            user_logger.warning(f"⚠ BLE Fan küldési hiba: {exc}")
-            self.is_connected = False
-            try:
-                await client.disconnect()
-            except Exception as exc2:
-                logger.debug(f"BLE disconnect hiba küldési hiba után: {exc2}")
-            self._client = None
-
-    async def _write_raw(self, command: str) -> None:
-        """Send an arbitrary command to the BLE GATT characteristic."""
-        client = self._client
-        if client is None or not client.is_connected:
-            return
+            return False
+        if command == "ROLLER:0":
+            self.off_confirmed.clear()
         try:
             await asyncio.wait_for(
-                client.write_gatt_char(
-                    self.characteristic_uuid,
-                    command.encode("utf-8"),
-                ),
+                client.write_gatt_char(self.characteristic_uuid, command.encode(), response=True),
                 timeout=self.command_timeout,
             )
-            logger.info(f"BLE Fan raw parancs elküldve: {command}")
         except Exception as exc:
-            logger.warning(f"BLE Fan raw parancs küldési hiba ({command}): {exc}")
+            user_logger.warning("BLE íráshiba (%s) %s", command, type(exc).__name__)
+            return False
+        logger.info("GATT írás sikeres (%s)", command)
+        return True
 
     async def disconnect(self) -> None:
         """Disconnect the BLE link and release the client."""

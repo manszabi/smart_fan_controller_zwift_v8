@@ -9,7 +9,12 @@ program parancsait.
 > [manszabi/FanController_OTA_debug](https://github.com/manszabi/FanController_OTA_debug)
 > repó. Az itteni másolat kényelmi célú, hogy a szoftver és a firmware egy
 > helyen legyen áttekinthető. Módosítást mindig **mindkét helyre** vezess át
-> (ez a másolat a firmware-repó `v7.19.0` állapotát tükrözi).
+> és a [rögzített commitot](UPSTREAM_COMMIT) is frissítsd. A CI a két
+> fájlkészletet és a tartalmat egyaránt összeveti. Csak ez a bevezető és a
+> commitazonosító helyi fájl. A firmware-repó saját automatizálása, Git-beállításai,
+> `todo` fájlja és korábbi fordításai kimaradnak. A build azonos mindkét helyen.
+> A `sender/run.bat` a főprojektben két szinttel, az önálló repóban egy szinttel
+> feljebb keresi a `.venv` mappát.
 
 ## Hogyan kapcsolódik a fő programhoz?
 
@@ -33,7 +38,7 @@ eszköznév `FanController`.
 |---|---|
 | `FanController_OTA_debug.ino` | **A firmware maga** (Arduino vázlat, ~2700 sor): BLE vezérlés + PIN-auth, relé-állapotgép break-before-make váltással, kézi (gombos) mód, failsafe-védelem, relé-visszajelzés figyelés (H11AA1M optocsatoló), fokozat-mentés áramszünetre (RTC+NVS), BLE OTA frissítés CRC-vel és health-checkkel, deep sleep, diagnosztikai napló. |
 | `README.md` | A firmware saját, részletes (magyar) dokumentációja: hardver/pinkiosztás, üzemmódok, gombvezérlés, OTA, hibaelhárítás. **Ezt olvasd először.** |
-| `verhistory.md` | A firmware teljes verziótörténete (v7.0.0 → v7.19.0). |
+| `verhistory.md` | A firmware teljes verziótörténete (v7.0.0 → v7.20.0). |
 | `partitions_custom.csv` | Egyedi flash-partíciós tábla (két OTA app-partíció + a `spiffs` címkéjű adatpartíció az OTA-átmenethez — v7.18.0 óta LittleFS fut rajta). |
 | `build.sh` | Fordítás arduino-cli-vel (XIAO ESP32-C3 alapból; `TARGET=c6` a C6-hoz). |
 | `sender/ota.py` | **BLE OTA feltöltő**: az új firmware `.bin` feltöltése vezeték nélkül (részenkénti CRC32-vel, újraküldéssel; v7.19.0 óta előtte PIN-azonosítás, `--pin`). `sender/discover.py`: BLE-eszközök listázása; `sender/run.bat`: Windows-indító. |
@@ -46,17 +51,12 @@ eszköznév `FanController`.
 
 ## Fordítás és telepítés dióhéjban
 
-1. **Fordítás:** `./build.sh` (arduino-cli + esp32 core 3.3.11 + OneButton
-   könyvtár szükséges; részletek a `build.sh` fejlécében). Arduino IDE-ből is
-   fordítható – board: *XIAO_ESP32C3*, partíció: `partitions_custom.csv`.
-2. **Első feltöltés:** USB-n (utána már mehet vezeték nélkül).
-3. **További frissítések OTA-val:**
-   `python sender/ota.py "<MAC-cím>" "FanController_OTA_debug.ino.bin" --pin 123456`
-   (v7.19.0 óta az OTA is PIN-hez kötött; a régi, PIN-t nem küldő `ota.py` már nem működik).
-4. **Ellenőrzés:** a HUD-ból vagy a `diag_client.py`-jal lekérdezhető a
-   diag.log – az első sora a futó stabil verzió (`[ver] 7.19.0`).
+1. **Fordítás** a [leírás](README.md#fordítás-build) alapján, `TARGET=c3 ./build.sh` vagy `TARGET=c6 ./build.sh`. Az alkalmazás a `build/c3/bin/` vagy `build/c6/bin/` mappába kerül.
+2. **Első feltöltés** USB-n, a mellékelt partíciós táblával.
+3. **OTA-frissítés** kikapcsolt kimenetekkel, az adott eszköz `.ino.bin` fájljával, a [küldő leírása](sender/README.md) szerint.
+4. **Ellenőrzés** a [diag_client.py](TOOLS_README.md) segítségével, a stabilizálási idő után. A `diag.log` első sorában keresd a `[ver] 7.20.0` bejegyzést. A HUD nem kér le diagnosztikai naplót.
 
-## Mi változott v7.14.9 óta (v7.15.0 – v7.19.0)
+## Mi változott v7.14.9 óta (v7.15.0 – v7.20.0)
 
 - **v7.15.0 – `[FIX-ESP-55]` deep sleep alatt beragadó görgő-relé.** Alvás közben a
   digitális IO tápdomain lekapcsol, a GPIO-k lebegnek, így szivárgó áram vagy zaj
@@ -93,6 +93,8 @@ eszköznév `FanController`.
     PIN-nél (`AUTH_FAIL`/`AUTH_LOCKED`) eddig is leállt a próbálkozással.
   - `[FIX-ESP-68]` Sikeres OTA után, ha a kliens 5 s-on belül bontott, **elmaradt az
     újraindulás** és a régi firmware futott tovább. Most azonnal újraindul.
+
+- **v7.20.0** – visszaállított fokozat időzítése, `ROLLER_OFF`, OTA-időkorlát és hibakezelés. A két board fordítását és a másolat egyezését a CI is ellenőrzi.
 
 ## A 2026-08-24-i átvilágítás eredménye (v7.14.8 – v7.14.9)
 

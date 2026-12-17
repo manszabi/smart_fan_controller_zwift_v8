@@ -1,5 +1,9 @@
 // FanController_OTA_debug — XIAO ESP32-C3/C6 ventilator+gorgo vezerlo (BLE+OTA). Valtozasok: verhistory.md
 #include <Arduino.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include "FanSafety.h"
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -68,8 +72,8 @@
 #endif
 
 // ===================== VERSION INFO =====================
-#define FIRMWARE_VERSION "7.19.0"
-#define FIRMWARE_DATE "2026-12-15"
+#define FIRMWARE_VERSION "7.20.0"
+#define FIRMWARE_DATE "2026-12-17"
 
 // ===================== PINS =====================
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -155,6 +159,16 @@ static const uint8_t OTA_TX_FS_INFO = 0xEF;   // [0xEF][total 3B][used 3B] — f
 
 static const size_t OTA_BUF_SIZE = 16384;  // OTA part-puffer (16 KB): átviteli sebesség vs. RAM egyensúly, csak OTA alatt foglalt
 static uint8_t* otaBuf = nullptr;
+// Only loop() owns the transfer state, part buffer and LittleFS operations.
+// BLE callbacks copy frames into a bounded FreeRTOS queue and never wait.
+struct OtaFrame {
+  uint16_t len;
+  uint8_t data[246];  // bundled sender uses 100 data bytes + opcode/index
+};
+static QueueHandle_t otaFrames = nullptr;
+static std::atomic<bool> otaDisconnected{false};
+static std::atomic<bool> otaOverflow{false};
+static OtaProgress otaProgress;
 
 // ===================== DIAG LOG (FIX-ESP-14) =====================
 #define DIAG_LOG_PATH "/diag.log"
@@ -170,12 +184,12 @@ const unsigned long DIAG_CHUNK_INTERVAL = 25;  // ms két csomag között (BLE f
 static BLECharacteristic* pOtaTx = nullptr;
 static BLECharacteristic* pOtaRx = nullptr;
 
-static bool otaDeviceConnected = false;                 // BLE OTA-kliens csatlakozva
+static std::atomic<bool> otaDeviceConnected{false};                 // BLE OTA-kliens csatlakozva
 static bool otaSendSize = true;                         // küldjük-e a flash-méretet a kliensnek
-static bool otaWriteFile = false;                       // van-e CRC-OK, kiírásra váró part
+static bool otaWriteFile = false;                       // ellenőrzésre és kiírásra váró part
 static int otaWriteLen = 0;                             // [FIX-ESP-38] az aktuális part hossza (egy buffer)
 static int otaParts = 0, otaCur = 0, otaMTU = 0;        // összes part / aktuális part / part-méret
-static int otaMode = OTA_NORMAL_MODE;                   // OTA állapotgép: NORMAL / UPDATE / INSTALL
+static std::atomic<int> otaMode{OTA_NORMAL_MODE};                   // OTA állapotgép: NORMAL / UPDATE / INSTALL
 static bool otaCrcOk = true;                            // CRC32 önteszt eredménye; FAIL esetén az OTA letiltva
 unsigned long otaReceivedBytes = 0, otaTotalBytes = 0;  // eddig kiírt / várt összes byte
 unsigned long otaLedTimer = 0;                          // OTA-villogás időzítő
@@ -240,7 +254,6 @@ const unsigned long BLE_RESTART_DELAY = 500;      // BLE-stack stabilizálódás
 const unsigned long FAILSAFE_TIMEOUT_MS = 10000;  // failsafe-ben ennyi LED-villogás után deep sleep (elég a hiba jelzésére)
 
 volatile bool zoneChanging = false;
-volatile unsigned long bleDisconnectTime = 0;
 const unsigned long BLE_ZONE_TIMEOUT_MS = 720000;  // BLE elszállás után 12 perccel mindent lekapcsol, ha zóna aktív (biztonsági)
 
 // ===================== FAN BLE UUIDs =====================
@@ -545,7 +558,7 @@ static uint32_t crc32_zlib(const uint8_t* p, size_t n) {
 // Eddig ugyanez a mező-lista háromszor, apró eltérésekkel ismétlődött (otaAbort,
 // otaWriteBinary "FS full", onDisconnect) — és egy negyedik helyen HIÁNYZOTT.
 static void otaResetState() {
-  otaMode = OTA_NORMAL_MODE;
+  otaProgress.nextPart();
   otaInstallWaiting = false;
   otaInstallWaitUntil = 0;
   otaReceivedBytes = 0;
@@ -561,6 +574,8 @@ static void otaResetState() {
     free(otaBuf);
     otaBuf = nullptr;
   }
+  if (otaFrames) xQueueReset(otaFrames);
+  otaMode = OTA_NORMAL_MODE;
 }
 
 static void otaAbort(const String& msg) {
@@ -587,47 +602,22 @@ static void rebootEspWithReason(const char* reason) {  // [MOD-25] volt: String 
   ESP.restart();
 }
 
-static void otaWriteBinary(fs::FS& fs, const char* path, uint8_t* dat, int len) {
-  OTA_DBG_P("FS write len=");
-  OTA_DBG_VLN(len);
-
+static bool otaWriteBinary(fs::FS& fs, const char* path, uint8_t* dat, int len) {
   File file = fs.open(path, FILE_APPEND);
   if (!file) {
-    DBG("FS write fail");
-    otaWriteFile = false;
-    return;
+    otaAbort("FS open failed");
+    return false;
   }
   size_t written = file.write(dat, len);
   file.close();
-  otaWriteFile = false;
-  otaReceivedBytes += written;  // [FIX-ESP-4] 2026-05-24: a TÉNYLEGESEN kiírt
-  OTA_DBG_P("FS write done, total=");
-  OTA_DBG_VLN(otaReceivedBytes);
-
-  if (written < (size_t)len) {
-    DBG_P("FS full! Wrote ");
-    DBG_V(written);
-    DBG_P(" of ");
-    DBG_V(len);
-    DBG_P(" bytes (FS free: ");
-    DBG_V(FLASH.totalBytes() - FLASH.usedBytes());
-    DBG(")");
-    DBG("Aborting OTA");
-
-    otaResetState();  // [FIX-ESP-57]
-
-    if (fs.exists(path)) {
-      fs.remove(path);
-      DBG("Partial update.bin removed");
-    }
-
-    if (pOtaTx) {
-      String result = String((char)OTA_TX_RESULT) + "ERR: FS full";
-      pOtaTx->setValue(result.c_str());
-      pOtaTx->notify();
-      delay(200);
-    }
+  if (written != (size_t)len) {
+    otaAbort("FS short write");
+    return false;
   }
+  otaWriteFile = false;
+  otaReceivedBytes += written;
+  otaProgress.last = millis();
+  return true;
 }
 
 void ota_boot_flow() {
@@ -785,6 +775,10 @@ bool performUpdate(Stream& updateSource, size_t updateSize) {
     DBG_VLN(updateSize);
     DBG_P("Got: ");
     DBG_VLN(written);
+    Update.abort();
+    wdtLogIfError("re-add", esp_task_wdt_add(NULL));
+    sendOtaResult(result + "ERR: short write");
+    return false;
   }
 
   DBG("Calling Update.end()...");
@@ -813,7 +807,9 @@ bool performUpdate(Stream& updateSource, size_t updateSize) {
   DBG_VLN(Update.isFinished() ? "true" : "false");
 
   if (!Update.isFinished()) {
-    DBG("ERROR: Update not finished!");
+    wdtLogIfError("re-add", esp_task_wdt_add(NULL));
+    sendOtaResult(result + "ERR: Not finished");
+    return false;
   }
 
   DBG("=== OTA DEBUG END ===");
@@ -821,7 +817,6 @@ bool performUpdate(Stream& updateSource, size_t updateSize) {
   DBG("WDT add back");
   wdtLogIfError("re-add", esp_task_wdt_add(NULL));  // [FIX-ESP-63]
 
-  result += "Written: " + String(written) + "/" + String(updateSize) + "\n";
   result += "OTA done\n";
 
   if (otaDeviceConnected) {
@@ -837,49 +832,23 @@ bool performUpdate(Stream& updateSource, size_t updateSize) {
 }
 
 void updateFromFS(fs::FS& fs) {
-  File updateBin = fs.open("/update.bin");
-  if (updateBin) {
-    if (updateBin.isDirectory()) {
-      DBG("update.bin is dir");
-      updateBin.close();
-      return;
-    }
-
-    size_t updateSize = updateBin.size();
-
-    if (updateSize > 0) {
-      DBG("Start OTA from FS");
-      // [FIX-ESP-57] Bukott telepítés (rossz magic / Update.begin / Update.end) után az
-      // otaMode eddig OTA_INSTALL_MODE-on maradt, a felső if-ek pedig már egyikre sem
-      // illeszkedtek (otaTotalBytes=0) → az eszköz VÉGLEG OTA-módban ragadt: nem futott
-      // az állapotgép (gomb, failsafe, relé-figyelés, diag, NVS-mentés se), csak a
-      // BLE-bontás vagy áramtalanítás hozta vissza. Most kötelezően visszaállunk.
-      if (!performUpdate(updateBin, updateSize)) {
-        DBG("OTA install failed → OTA state reset");
-        diagLog("[ota] install failed -> state reset");
-        otaResetState();
-      }
-    } else {
-      DBG("update.bin empty");
-    }
-
-    updateBin.close();
-
-    DBG("Removing update.bin");
-    fs.remove("/update.bin");
-
-  } else {
-    DBG("update.bin not found");
+  File image = fs.open("/update.bin", FILE_READ);
+  if (!image || image.isDirectory() || !otaTotalBytes || image.size() != otaTotalBytes) {
+    if (image) image.close();
+    otaAbort("invalid image file");
+    return;
   }
+  bool installed = performUpdate(image, image.size());
+  image.close();
+  fs.remove("/update.bin");
+  if (!installed) otaResetState();
 }
 
-// ===================== BLE SERVER CALLBACKS =====================
 class MyServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer* pServer) {
     bleConnected = true;
     otaDeviceConnected = true;
     DBG("BLE connected");
-    bleDisconnectTime = 0;
   };
 
   void onDisconnect(BLEServer* pServer) {
@@ -887,7 +856,6 @@ class MyServerCallbacks : public BLEServerCallbacks {
     otaDeviceConnected = false;
     isAuthenticated = false;
     // [FIX-ESP-67] authAttempts / authLocked / lockoutStart szándékosan MARAD.
-    bleDisconnectTime = millis();
     DBG("BLE disconnected");
 
     if (diagStreaming) {
@@ -897,28 +865,7 @@ class MyServerCallbacks : public BLEServerCallbacks {
     diagRequested = false;
     diagClearRequested = false;
 
-    // [MOD-27] A flash-méret csomagot kapcsolatonként egyszer küldjük; eddig a flag
-    // bontáskor nem állt vissza, így egy MÁSODIK OTA-kliens már nem kapta meg.
-    otaSendSize = true;
-
-    if (otaPendingReboot) {
-      // [FIX-ESP-68] A telepítés már SIKERÜLT (az új image a következő boot-partíción
-      // van), csak az eredmény-üzenet kiküldése miatt vártunk 5 s-ot. Eddig a bontás
-      // ezt "megszakadt OTA"-nak vette és törölte az ütemezett újraindítást → az eszköz
-      // a RÉGI firmware-rel futott tovább a következő resetig. Most azonnal indulunk
-      // újra (a callbackből nem resetelünk: az otaLoop() végzi el a loop-taszkban).
-      DBG("BLE disconnected after successful OTA → reboot now");
-      otaRebootAt = millis();
-    } else if (otaMode != OTA_NORMAL_MODE) {
-      DBG("OTA interrupted – resetting OTA state");
-      otaResetState();  // [FIX-ESP-57]
-      otaPendingReboot = false;
-      otaRebootAt = 0;
-      if (FLASH.exists("/update.bin")) {
-        FLASH.remove("/update.bin");
-        DBG("Incomplete update.bin removed");
-      }
-    }
+    otaDisconnected = true;  // loop() handles abort or post-install reboot
 
     if (bleEnabled) {
       portENTER_CRITICAL(&bleCmdMux);
@@ -932,8 +879,8 @@ class MyServerCallbacks : public BLEServerCallbacks {
 // ===================== FAN CHARACTERISTIC CALLBACKS =====================
 class MyCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pCharacteristic) {
-    if (!bleConnected) {
-      DBG("BLE cmd rejected (no conn)");
+    if (!bleConnected || otaIsRunning()) {
+      DBG("BLE cmd rejected (no conn or OTA)");
       return;
     }
 
@@ -1008,6 +955,10 @@ class MyCallbacks : public BLECharacteristicCallbacks {
       }
 
       portENTER_CRITICAL(&bleCmdMux);
+      if (otaIsRunning()) {
+        portEXIT_CRITICAL(&bleCmdMux);
+        return;
+      }
       bleCmd.zone = zone;
       bleCmd.hasCommand = true;
       portEXIT_CRITICAL(&bleCmdMux);
@@ -1036,6 +987,10 @@ class MyCallbacks : public BLECharacteristicCallbacks {
       }
 
       portENTER_CRITICAL(&bleCmdMux);
+      if (otaIsRunning()) {
+        portEXIT_CRITICAL(&bleCmdMux);
+        return;
+      }
       bleCmd.mainCommand = mainCmd;
       bleCmd.hasMainCommand = true;
       portEXIT_CRITICAL(&bleCmdMux);
@@ -1100,119 +1055,100 @@ class OtaCallbacks : public BLECharacteristicCallbacks {
       return;
     }
 
-    // [FIX-ESP-62] Csonka csomagnál eddig a fejléc-mezőket a BLE értékpuffer VÉGÉN
-    // TÚL olvastuk (0xFB: pData[1]; 0xFE/0xFF: pData[1..4]). A 0xFC-nek már volt
-    // hossz-őre ([FIX-ESP-51] mellett), a többinek nem — pótolva.
-    const int needLen = (pData[0] == OTA_RX_PART_CHUNK) ? 2
-                        : ((pData[0] == OTA_RX_TOTAL_SIZE || pData[0] == OTA_RX_BEGIN) ? 5 : 1);
-    if (len < needLen) {
-      DBG_P("OTA packet too short, cmd=0x");
-      DBG_VLN(pData[0], HEX);
+    if (!otaFrames || otaDisconnected || !otaDeviceConnected) return;
+    OtaFrame frame;
+    if (len > (int)sizeof(frame.data)) {
+      otaOverflow = true;
       return;
     }
-
-    if (pData[0] == OTA_RX_PART_CHUNK) {
-      if (otaBuf) {
-        int base = pData[1] * otaMTU;
-        for (int x = 0; x < len - 2; x++) {
-          if ((base + x) < (int)OTA_BUF_SIZE) otaBuf[base + x] = pData[x + 2];
-        }
-      }
-
-    } else if (pData[0] == OTA_RX_PART_END) {
-      OTA_DBG_P("0xFC part=");
-      OTA_DBG_VLN((pData[3] * 256) + pData[4]);
-      if (len < 9) {
-        DBG("0xFC too short (no CRC) — re-requesting part");
-        otaPartRetry++;
-        if (otaPartRetry <= MAX_PART_RETRY && pOtaTx) {
-          uint8_t rq[] = { OTA_TX_REQ_PART, (uint8_t)(otaExpectedPart / 256), (uint8_t)(otaExpectedPart % 256) };
-          pOtaTx->setValue(rq, 3);
-          pOtaTx->notify();
-        } else {
-          otaAbort("0xFC truncated");
-        }
-      } else {
-        // [FIX-ESP-51] A 0xFC hosszmezője (0..65535) vezérli a CRC-számítás és a
-        // fájlba írás olvasását az OTA_BUF_SIZE (16 KB) pufferből. A 0xFB író ág már
-        // határ-ellenőrzött, ez viszont eddig nem volt: sérült/eltérő PART-méretű
-        // kliens ~48 KB heap-túlolvasást okozhatott. Nem fér bele → abort.
-        int wlen = (pData[1] * 256) + pData[2];
-        if (wlen <= 0 || wlen > (int)OTA_BUF_SIZE) {
-          DBG_P("0xFC bad part length: ");
-          DBG_VLN(wlen);
-          otaAbort("bad part length");
-        } else {
-          otaWriteLen = wlen;
-          otaExpectedCrc = ((uint32_t)pData[5] << 24) | ((uint32_t)pData[6] << 16) | ((uint32_t)pData[7] << 8) | ((uint32_t)pData[8]);
-          otaCur = (pData[3] * 256) + pData[4];
-          otaWriteFile = true;
-        }
-      }
-
-    } else if (pData[0] == OTA_RX_FILE_DEL) {
-      if (FLASH.exists("/update.bin")) {
-        FLASH.remove("/update.bin");
-      }
-
-    } else if (pData[0] == OTA_RX_TOTAL_SIZE) {
-      otaReceivedBytes = 0;
-      otaTotalBytes = ((uint32_t)pData[1] << 24) | ((uint32_t)pData[2] << 16) | ((uint32_t)pData[3] << 8) | ((uint32_t)pData[4]);
-      uint32_t fsFree = FLASH.totalBytes() - FLASH.usedBytes();
-      DBG_P("FS free: ");
-      DBG_VLN(fsFree);
-      DBG_P("OTA size: ");
-      DBG_VLN(otaTotalBytes);
-
-      const uint32_t FS_OVERHEAD = 4096;  // egy blokknyi tartalék a fájlrendszer metaadatainak
-      if (otaTotalBytes + FS_OVERHEAD > fsFree) {
-        DBG("ERR: FS too small for OTA");
-        DBG_P("Need (with overhead): ");
-        DBG_VLN(otaTotalBytes + FS_OVERHEAD);
-        DBG_P("Available: ");
-        DBG_VLN(fsFree);
-
-        if (pOtaTx) {
-          String result = String((char)OTA_TX_RESULT) + "ERR: FS too small (need " + String(otaTotalBytes + FS_OVERHEAD) + ", have " + String(fsFree) + ")";
-          pOtaTx->setValue(result.c_str());
-          pOtaTx->notify();
-          delay(200);
-        }
-
-        otaMode = OTA_NORMAL_MODE;
-        otaTotalBytes = 0;
-        otaReceivedBytes = 0;
-        return;
-      }
-
-    } else if (pData[0] == OTA_RX_BEGIN) {
-      otaParts = (pData[1] * 256) + pData[2];
-      otaMTU = (pData[3] * 256) + pData[4];
-      otaCur = 0;
-      otaWriteFile = false;
-      otaPartRetry = 0;
-      otaExpectedPart = 0;
-      if (!otaBuf) otaBuf = (uint8_t*)malloc(OTA_BUF_SIZE);
-      if (!otaBuf) {
-        DBG("OTA abort: malloc fail (no RAM)");
-        otaAbort("no RAM for OTA");
-      } else {
-        otaMode = OTA_UPDATE_MODE;
-        DBG_P("OTA parts: ");
-        DBG_VLN(otaParts);
-        if (pOtaTx) {
-          uint8_t rq[] = { OTA_TX_REQ_PART, 0x00, 0x00 };
-          pOtaTx->setValue(rq, 3);
-          pOtaTx->notify();
-        }
-      }
-
-    } else if (pData[0] == OTA_RX_FS_FORMAT) {
-      FLASH.format();
-      otaSendSize = true;
-    }
+    frame.len = len;
+    memcpy(frame.data, pData, len);
+    if (xQueueSend(otaFrames, &frame, 0) != pdTRUE) otaOverflow = true;
   }
 };
+
+static void otaRequestPart() {
+  otaProgress.nextPart();
+  uint8_t rq[] = { OTA_TX_REQ_PART, uint8_t(otaExpectedPart >> 8), uint8_t(otaExpectedPart) };
+  pOtaTx->setValue(rq, sizeof(rq));
+  pOtaTx->notify();
+}
+
+// Runs exclusively in loop(). A missing/out-of-order chunk triggers the same
+// bounded retry as a bad CRC; never write a partial or duplicate part.
+static void otaProcessFrame(const OtaFrame& frame) {
+  const uint8_t* d = frame.data;
+  const int len = frame.len;
+  if (otaMode == OTA_NORMAL_MODE) {
+    if (mainActive || relaysEnabled || currentZone || zoneChangeInProgress ||
+        manualMode || currentState != STATE_NORMAL || diagStreaming) {
+      otaAbort("outputs busy");
+      return;
+    }
+    if (d[0] == OTA_RX_FILE_DEL && len == 1) {
+      if (FLASH.exists("/update.bin") && !FLASH.remove("/update.bin")) {
+        otaAbort("FS delete failed");
+        return;
+      }
+      otaTotalBytes = 0;
+    } else if (d[0] == OTA_RX_FS_FORMAT && len == 1) {
+      if (!FLASH.format()) otaAbort("FS format failed");
+      otaSendSize = true;
+    } else if (d[0] == OTA_RX_TOTAL_SIZE && len == 5) {
+      otaTotalBytes = (uint32_t(d[1]) << 24) | (uint32_t(d[2]) << 16) |
+                      (uint32_t(d[3]) << 8) | d[4];
+      const size_t available = FLASH.totalBytes() - FLASH.usedBytes();
+      const esp_partition_t* slot = esp_ota_get_next_update_partition(nullptr);
+      if (!slot || !otaTotalBytes || otaTotalBytes > slot->size ||
+          available <= 4096 || otaTotalBytes > available - 4096) {
+        otaAbort("invalid size");
+      }
+    } else if (d[0] == OTA_RX_BEGIN && len == 5 && otaTotalBytes) {
+      otaParts = d[1] * 256 + d[2];
+      otaMTU = d[3] * 256 + d[4];
+      if (!otaParts || !otaMTU || otaMTU > (int)sizeof(frame.data) - 2 ||
+          otaTotalBytes > otaParts * OTA_BUF_SIZE || FLASH.exists("/update.bin")) {
+        otaAbort("invalid begin");
+        return;
+      }
+      otaBuf = (uint8_t*)malloc(OTA_BUF_SIZE);
+      if (!otaBuf) {
+        otaAbort("no RAM for OTA");
+        return;
+      }
+      // Discard pending fan commands. They must not execute after an abort.
+      portENTER_CRITICAL(&bleCmdMux);
+      otaMode = OTA_UPDATE_MODE;
+      bleCmd.hasCommand = false;
+      bleCmd.hasMainCommand = false;
+      portEXIT_CRITICAL(&bleCmdMux);
+      otaProgress.last = millis();
+      otaRequestPart();
+    } else {
+      otaAbort("unexpected frame");
+    }
+    return;
+  }
+  if (otaMode != OTA_UPDATE_MODE || !otaBuf || otaWriteFile) return;
+  if (d[0] == OTA_RX_PART_CHUNK && len > 2) {
+    const int base = d[1] * otaMTU;
+    if (!otaProgress.accept(millis(), base, len - 2, otaMTU, OTA_BUF_SIZE)) return;
+    memcpy(otaBuf + base, d + 2, len - 2);
+  } else if (d[0] == OTA_RX_PART_END && len == 9) {
+    otaWriteLen = d[1] * 256 + d[2];
+    otaCur = d[3] * 256 + d[4];
+    if (otaCur != otaExpectedPart || otaWriteLen <= 0 ||
+        otaWriteLen > (int)OTA_BUF_SIZE || otaReceivedBytes + otaWriteLen > otaTotalBytes) {
+      otaAbort("invalid part");
+      return;
+    }
+    otaExpectedCrc = (uint32_t(d[5]) << 24) | (uint32_t(d[6]) << 16) |
+                     (uint32_t(d[7]) << 8) | d[8];
+    otaWriteFile = true;
+  } else {
+    otaAbort("invalid frame");
+  }
+}
 
 // Bypass-mód jelzés: 1 mp gyors váltakozó LED-villogás (defenzív: 1 ms delay + WDT reset, nem 60 ms blokkolás)
 static void bypassBlinkIndicator() {
@@ -1323,6 +1259,11 @@ void otaInitService(BLEServer* server) {
     return;
   }
 
+  otaFrames = xQueueCreate(32, sizeof(OtaFrame));
+  if (!otaFrames) {
+    diagLog("[ota] RX queue allocation failed");
+    return;
+  }
   BLEService* pOtaService = server->createService(OTA_SERVICE_UUID);
 
   pOtaTx = pOtaService->createCharacteristic(
@@ -1928,7 +1869,7 @@ void loop() {
   if (relayTestPending) {
     if (relaySenseBypass || mainActive || relaysEnabled || now2 >= RELAY_TEST_WINDOW_MS) {
       relayTestPending = false;  // elévült/nem futtatható — csendben elhagyjuk
-    } else if (!bleConnected) {
+    } else if (!bleConnected && !otaIsRunning()) {
       relayTestPending = false;
       relayBootTest();
     }
@@ -2084,33 +2025,12 @@ void normalMode() {
     bleRestartMsgShownLocal = false;
   }
 
-  static Timer bleZoneTimeout{ 0, BLE_ZONE_TIMEOUT_MS };
-  static bool bleZoneTimeoutMsgShownLocal = false;
-
-  if (!bleConnected && currentZone != 0 && !manualMode) {
-
-    if (bleDisconnectTime != 0) {
-
-      if (bleZoneTimeout.last == 0)
-        bleZoneTimeout.last = bleDisconnectTime;
-
-      if (!bleZoneTimeoutMsgShownLocal) {
-        DBG("BLE lost, zone timeout start");
-        bleZoneTimeoutMsgShownLocal = true;
-      }
-
-      if (bleZoneTimeout.elapsed(nowNormalMode)) {
-        DBG("Zone timeout → all OFF");
-        setFanZone(0, SRC_NONE);
-        deactivateMain();
-        disableRelays();
-        bleZoneTimeoutMsgShownLocal = false;
-      }
-    }
-
-  } else {
-    bleZoneTimeout.last = nowNormalMode;
-    bleZoneTimeoutMsgShownLocal = false;
+  static OfflineTimer offline;
+  if (offline.expired(nowNormalMode, !bleConnected && currentZone != 0 && !manualMode,
+                      BLE_ZONE_TIMEOUT_MS)) {
+    DBG("Zone timeout → all OFF");
+    deactivateMain();  // also cancels a pending relay transition
+    disableRelays();
   }
 
   button.tick();
@@ -2249,6 +2169,10 @@ void handleBleCommand() {
     } else {
       deactivateMain();
       if (currentZone == 0) disableRelays();
+      if (bleConnected && pCharacteristic) {
+        pCharacteristic->setValue("ROLLER_OFF");
+        pCharacteristic->notify();
+      }
     }
   }
 }
@@ -2791,7 +2715,30 @@ void enterDeepSleep(const char* reason) {
 
 // ===================== OTA LOOP =====================
 void otaLoop() {
-  if (!pOtaTx || !pOtaRx) return;
+  if (!pOtaTx || !pOtaRx || !otaFrames) return;
+  if (otaDisconnected.exchange(false)) {
+    otaSendSize = true;
+    if (otaPendingReboot) {
+      otaRebootAt = millis();
+    } else {
+      if (otaIsRunning() && FLASH.exists("/update.bin")) FLASH.remove("/update.bin");
+      otaResetState();
+    }
+  }
+  if (!otaPendingReboot && otaOverflow.exchange(false)) {
+    otaAbort("RX queue full");
+    return;
+  }
+  if (otaMode == OTA_UPDATE_MODE && otaProgress.expired(millis())) {
+    otaAbort("transfer timeout");
+    return;
+  }
+  OtaFrame frame;
+  for (int n = 0; n < 32 && !otaWriteFile && !otaPendingReboot && otaDeviceConnected &&
+       !otaDisconnected && xQueueReceive(otaFrames, &frame, 0) == pdTRUE; ++n) {
+    otaProcessFrame(frame);
+  }
+  if (otaDisconnected) return;
 
   // [FIX-ESP-53] wrap-safe határidő (v.ö. [FIX-ESP-49]): a nyers `millis() >= deadline`
   // a millis()-túlcsordulás körül azonnal igazzá válna (az 5 s várakozás kimaradna)
@@ -2843,99 +2790,42 @@ void otaLoop() {
         uint8_t* buf = otaBuf;
         int blen = otaWriteLen;
 
-        uint32_t crc = crc32_zlib(buf, (size_t)blen);
-
-        if (crc != otaExpectedCrc) {
+        if (otaProgress.gap || blen != otaProgress.bytes ||
+            crc32_zlib(buf, (size_t)blen) != otaExpectedCrc) {
           otaWriteFile = false;
-          otaPartRetry++;
-          DBG_P("OTA CRC fail part=");
-          DBG_V(otaCur);
-          DBG_P(" got=0x");
-          DBG_V(crc, HEX);
-          DBG_P(" exp=0x");
-          DBG_V(otaExpectedCrc, HEX);
-          DBG_P(" try=");
-          DBG_VLN(otaPartRetry);
-
-          if (otaPartRetry <= MAX_PART_RETRY) {
-            char e[72];
-            snprintf(e, sizeof(e), "[ota] crc retry part=%d try=%d", otaCur, otaPartRetry);
-            diagLog(e);
-            otaExpectedPart = otaCur;  // [FIX-ESP-35] ugyanezt a partot várjuk vissza
-            uint8_t rq[] = { OTA_TX_REQ_PART, (uint8_t)(otaCur / 256), (uint8_t)(otaCur % 256) };
-            pOtaTx->setValue(rq, 3);
-            pOtaTx->notify();
-            delay(50);
+          if (++otaPartRetry <= MAX_PART_RETRY) {
+            diagLog("[ota] crc retry");
+            otaRequestPart();
           } else {
             otaAbort("CRC fail part " + String(otaCur));
           }
           break;
         }
-
         otaPartRetry = 0;
-        otaWriteBinary(FLASH, "/update.bin", buf, blen);  // otaWriteFile=false, otaReceivedBytes += blen
-
-        if (otaMode != OTA_UPDATE_MODE) break;
-
-        if (otaCur + 1 == otaParts) {
-          uint8_t com[] = { OTA_TX_COMPLETE, (uint8_t)((otaCur + 1) / 256), (uint8_t)((otaCur + 1) % 256) };
-          pOtaTx->setValue(com, 3);
+        if (!otaWriteBinary(FLASH, "/update.bin", buf, blen)) break;
+        if (otaDisconnected) return;
+        if (++otaExpectedPart == otaParts) {
+          uint8_t com[] = { OTA_TX_COMPLETE, uint8_t(otaParts >> 8), uint8_t(otaParts) };
+          pOtaTx->setValue(com, sizeof(com));
           pOtaTx->notify();
-          delay(50);
-          if (otaBuf) {
-            free(otaBuf);
-            otaBuf = nullptr;
-          }
+          free(otaBuf);
+          otaBuf = nullptr;
           otaMode = OTA_INSTALL_MODE;
         } else {
-          otaExpectedPart = otaCur + 1;  // [FIX-ESP-35] ezt várjuk vissza
-          uint8_t rq[] = { OTA_TX_REQ_PART, (uint8_t)((otaCur + 1) / 256), (uint8_t)((otaCur + 1) % 256) };
-          pOtaTx->setValue(rq, 3);
-          pOtaTx->notify();
-          delay(50);
+          otaRequestPart();
         }
       }
-
       break;
 
     case OTA_INSTALL_MODE:
-
-      if (otaInstallWaiting) {
-        if ((long)(millis() - otaInstallWaitUntil) >= 0) {  // [FIX-ESP-53] wrap-safe
-          otaInstallWaiting = false;
-          if (otaReceivedBytes == otaTotalBytes && otaTotalBytes > 0) {
-            uint32_t savedTotal = otaTotalBytes;
-            otaTotalBytes = 0;
-            otaReceivedBytes = 0;
-            updateFromFS(FLASH);
-            (void)savedTotal;  // ha esetleg debug-hoz kéne
-          } else {
-            // [FIX-ESP-41] size mismatch → abort instead of infinite retry loop
-            char msg[64];
-            snprintf(msg, sizeof(msg), "size mismatch exp=%u got=%u",
-                     (unsigned)otaTotalBytes, (unsigned)otaReceivedBytes);
-            otaAbort(msg);
-          }
-        }
-        break;  // Várakozás alatt nem futtatjuk le az alábbi logikát
-      }
-
-      if (otaReceivedBytes == otaTotalBytes && otaTotalBytes > 0) {
-        DBG("OTA file complete");
+      if (otaPendingReboot) break;
+      if (!otaTotalBytes || otaReceivedBytes != otaTotalBytes) {
+        otaAbort("size mismatch");
+      } else if (!otaInstallWaiting) {
         otaInstallWaiting = true;
         otaInstallWaitUntil = millis() + 2000;
-
-      } else if (otaTotalBytes > 0) {
-        DBG("OTA incomplete");
-        DBG_P("Expected: ");
-        DBG_VLN(otaTotalBytes);
-        DBG_P("Received: ");
-        DBG_VLN(otaReceivedBytes);
-        // [FIX-ESP-41] Defensive: abort immediately on size mismatch instead of silent retry loop
-        char msg[64];
-        snprintf(msg, sizeof(msg), "size mismatch exp=%u got=%u",
-                 (unsigned)otaTotalBytes, (unsigned)otaReceivedBytes);
-        otaAbort(msg);
+      } else if ((long)(millis() - otaInstallWaitUntil) >= 0 && !otaDisconnected) {
+        updateFromFS(FLASH);
       }
       break;
   }

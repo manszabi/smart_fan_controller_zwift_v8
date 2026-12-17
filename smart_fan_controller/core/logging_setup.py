@@ -31,20 +31,9 @@ user_logger = logging.getLogger("user")
 
 
 def _default_log_dir() -> str:
-    """The default log directory: the directory of the
-    ``zwift_fan_controller.py`` entry script (next to the exe when frozen).
-
-    This module lives under ``smart_fan_controller/core/``, so the entry
-    script (project root) is three levels up. Before the refactor logging
-    lived in the entry script itself, putting the logs next to the script
-    – this restores that behavior.
-    """
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    # .../<root>/smart_fan_controller/core/logging_setup.py → <root>
-    return os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    )
+    """Keep installed package directories read-only."""
+    from smart_fan_controller.config.paths import default_settings_dir
+    return str(default_settings_dir())
 
 
 # Module-level state

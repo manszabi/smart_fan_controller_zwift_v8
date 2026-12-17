@@ -8,6 +8,7 @@ settings.json – consistent with the main app's configuration.
 from __future__ import annotations
 
 import logging
+import tempfile
 import os
 import sys
 
@@ -56,10 +57,8 @@ def resolve_log_dir(log_directory: str | None) -> str:
     resolved = os.path.abspath(os.path.expanduser(log_directory))
     try:
         os.makedirs(resolved, exist_ok=True)
-        test_file = os.path.join(resolved, ".log_write_test")
-        with open(test_file, "w", encoding="utf-8") as fh:
-            fh.write("test")
-        os.remove(test_file)
+        with tempfile.TemporaryFile(dir=resolved):
+            pass
         return resolved
     except OSError:
         log.warning(

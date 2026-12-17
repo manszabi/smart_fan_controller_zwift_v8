@@ -353,7 +353,7 @@ async def zone_controller_task(
 
         if zone_to_send is not None:
             await send_zone(zone_to_send, zone_queue)
-            user_logger.info(f"→ Zóna elküldve: LEVEL:{zone_to_send}")
+            user_logger.info(f"→ Zóna sorba állítva: LEVEL:{zone_to_send}")
 
 
 def _clear_stale_display(
@@ -554,6 +554,7 @@ async def _guarded_task(
     coro: Coroutine[Any, Any, None],
     name: str,
     *,
+    critical: bool = False,
     max_retries: int = 0,
     retry_delay: float = 5.0,
     coro_factory: Callable[[], Coroutine[Any, Any, None]] | None = None,
@@ -570,6 +571,7 @@ async def _guarded_task(
     Args:
         coro: The coroutine to run (for the first run).
         name: Name of the task (for logging).
+        critical: A permanent processing loop must fail its supervising group.
         max_retries: Maximum retry count (0 = no retry).
         retry_delay: Initial wait in seconds before a restart.
         coro_factory: Zero-argument callable returning a fresh coroutine.
@@ -580,6 +582,8 @@ async def _guarded_task(
     while True:
         try:
             await current_coro
+            if critical:
+                raise RuntimeError(f"{name} váratlanul befejeződött")
             return  # Normal completion
         except asyncio.CancelledError:
             raise
@@ -598,4 +602,6 @@ async def _guarded_task(
                 logger.error(
                     f"Task '{name}' váratlanul leállt: {exc}", exc_info=True
                 )
+                if critical:
+                    raise
                 return

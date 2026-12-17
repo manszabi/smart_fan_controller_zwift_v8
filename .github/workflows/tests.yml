@@ -17,7 +17,7 @@ permissions:
 jobs:
   # ──────────────────────────────────────────────────────────────────
   # Headless mag: PySide6 NÉLKÜL fut, ahogy a program is futhat
-  # (pl. Raspberry Pi terminálban). A conftest Qt/bleak/openant stub-jai
+  # (pl. Raspberry Pi terminálban). A conftest Qt/openant stub-jai
   # veszik át a helyüket, így ez a job pont azt a konfigurációt fedi le,
   # amit a HUD-os job nem.
   # ──────────────────────────────────────────────────────────────────
@@ -39,12 +39,9 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Függőségek
-        # A zwift_api modul importidőben kéri a requests-et, ezért a "zwift"
-        # extra a headless futáshoz is kell. A bleak/openant/PySide6 hiányát
-        # a conftest stub-jai kezelik – pont ezt az utat teszteljük itt.
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,zwift]"
+          pip install -e ".[dev]"
 
       - name: Tesztek
         run: pytest
@@ -87,7 +84,7 @@ jobs:
       - name: Függőségek
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,zwift,ui]"
+          pip install -e ".[dev,ant,ui]"
 
       - name: Tesztek (valódi Qt)
         run: pytest
@@ -152,4 +149,26 @@ jobs:
               raise SystemExit(f"Hiányzó csomag-adatfájl(ok): {missing}")
           print(f"{wheel.name}: minden szükséges adatfájl benne van "
                 f"({len(names)} bejegyzés)")
+          PY
+
+      - name: Wheel próba önálló környezetben, a forrásfán kívül
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          source "$RUNNER_TEMP/smoke/bin/activate"
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          python -m pip check
+          smart-fan-controller --help
+          python -I -m smart_fan_controller.zwift_api --help
+          python -I - <<'PY'
+          from pathlib import Path
+          from smart_fan_controller.config import load_settings
+          from smart_fan_controller.config.paths import resolve_settings_path
+          from smart_fan_controller.zwift_api import __main__ as helper
+          path = resolve_settings_path()
+          assert path == helper.resolve_settings_path()
+          assert Path(path) == Path.cwd() / "config/smart-fan-controller/settings.json"
+          assert load_settings(path)["datasource"].power_source == "zwiftudp"
+          assert Path(path).is_file()
           PY
