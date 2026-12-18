@@ -16,6 +16,9 @@ program parancsait.
 > A `sender/setup_ota.bat` a firmware könyvtárában állítja be a `.venv` környezetet.
 > A `sender/run.bat` ezt keresi először, majd a főprojekt `.venv` mappáját.
 > A telepítő önmagában nem indít OTA-frissítést.
+> Az új [Windows-indító](sender/README.md#ble-keresés-és-diagnosztika) `run.bat --scan`
+> paranccsal csak listáz. A `run.bat --debug` a keresés után fel is tölti a firmware-t.
+> A régi indító figyelmen kívül hagyhatja a kapcsolókat, ezért előbb frissítsd.
 
 ## Hogyan kapcsolódik a fő programhoz?
 

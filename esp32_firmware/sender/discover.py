@@ -1,10 +1,20 @@
-import asyncio
-from bleak import BleakScanner
+"""Compatibility command for discovery only, even when OTA debug is enabled."""
+import sys
+
+try:
+    if __package__:
+        from .ota import main, scan_devices
+    else:
+        from ota import main, scan_devices
+except ModuleNotFoundError as exc:
+    if __name__ != "__main__" or exc.name != "bleak":
+        raise
+    sys.exit("Hiányzik a bleak. Windows alatt futtasd a sender/setup_ota.bat fájlt.")
+
 
 async def run():
-    devices = await BleakScanner.discover()
-    for d in devices:
-        print(d)
+    await scan_devices()
+
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    sys.exit(main(["--scan", *sys.argv[1:]]))

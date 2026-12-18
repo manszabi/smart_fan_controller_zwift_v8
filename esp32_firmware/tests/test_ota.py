@@ -111,3 +111,88 @@ def test_sender_uuids_match_firmware():
     assert uuids["OTA_SERVICE_UUID"] == ota.UART_SERVICE_UUID
     assert uuids["OTA_CHARACTERISTIC_UUID_RX"] == ota.UART_RX_CHAR_UUID
     assert uuids["OTA_CHARACTERISTIC_UUID_TX"] == ota.UART_TX_CHAR_UUID
+
+
+ADDRESS = "AA:BB:CC:DD:EE:FF"
+
+
+def advertisement(address, name, rssi, local=None):
+    from types import SimpleNamespace
+    return (SimpleNamespace(address=address, name=name),
+            SimpleNamespace(local_name=local, rssi=rssi))
+
+
+def test_scan_only_marks_address_and_never_connects(monkeypatch, capsys):
+    target = advertisement(ADDRESS, None, -52, "FanController")
+    other = advertisement("00:11:22:33:44:55", "FanController", -68)
+    unknown = advertisement("00:00:00:00:00:00", None, None)
+    radio = MagicMock()
+    radio.discover = AsyncMock(return_value={d.address: (d, a) for d, a in (target, other, unknown)})
+    client = MagicMock()
+    upload = AsyncMock()
+    monkeypatch.setattr(ota, "DEBUG", True)
+    monkeypatch.setattr(ota, "BleakScanner", radio)
+    monkeypatch.setattr(ota, "BleakClient", client)
+    monkeypatch.setattr(ota, "start_ota", upload)
+    assert ota.main(["--scan", "aa-bb-cc-dd-ee-ff"]) == 0
+    radio.discover.assert_awaited_once_with(timeout=10.0, return_adv=True)
+    output = capsys.readouterr().out
+    assert output.count("<<") == 1
+    assert "-52 dBm  FanController  <<" in output
+    assert "-68 dBm  FanController" in output
+    assert "(névtelen)" in output
+    assert ota.main(["--scan"]) == 0
+    assert "<<" not in capsys.readouterr().out
+    for args in (["--scan", ADDRESS, "firmware.bin"], ["--scan", "--debug"]):
+        with pytest.raises(SystemExit) as exc:
+            ota.main(args)
+        assert exc.value.code == 2
+    upload.assert_not_called()
+    client.assert_not_called()
+    radio.find_device_by_address.assert_not_called()
+
+
+def test_scan_failure_and_empty_list(monkeypatch, capsys):
+    discover = AsyncMock(side_effect=[{}, OSError("no radio")])
+    monkeypatch.setattr(ota, "BleakScanner", MagicMock(discover=discover))
+    assert ota.main(["--scan"]) == 0
+    assert "Nem található" in capsys.readouterr().out
+    assert ota.main(["--scan"]) == 1
+    assert "OSError" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["ota", "debug", "constant", "miss"])
+def test_upload_uses_only_requested_device(tmp_path, monkeypatch, capsys, mode):
+    image = tmp_path / "app.bin"
+    image.write_bytes(b"\xe9test")
+    target, adv = advertisement(ADDRESS, "FanController", -45)
+    other, adv2 = advertisement("01:02:03:04:05:06", "FanController", -20)
+    devices = {other.address: (other, adv2)}
+    if mode != "miss":
+        devices[ADDRESS] = (target, adv)
+    radio = MagicMock()
+    radio.discover = AsyncMock(return_value=devices)
+    radio.find_device_by_address = AsyncMock(return_value=target)
+    monkeypatch.setattr(ota, "BleakScanner", radio)
+    monkeypatch.setattr(ota, "DEBUG", mode == "constant")
+    client = MagicMock()
+    monkeypatch.setattr(ota, "BleakClient", client)
+    monkeypatch.setattr(ota, "authenticate", AsyncMock(return_value=True))
+
+    async def finish(connection, payload, events, *, debug):
+        assert debug == (mode != "ota")
+        client.call_args.kwargs["disconnected_callback"](connection)
+        return True
+
+    monkeypatch.setattr(ota, "transfer", finish)
+    args = [ADDRESS.lower(), str(image), "--pin", "789234"]
+    if mode in ("debug", "miss"):
+        args.append("--debug")
+    assert ota.main(args) == 0
+    assert client.call_args.args[0] is target
+    assert radio.discover.await_count == int(mode != "ota")
+    if mode in ("ota", "miss"):
+        radio.find_device_by_address.assert_awaited_once_with(ADDRESS, timeout=20.0)
+    else:
+        radio.find_device_by_address.assert_not_called()
+    assert "789234" not in capsys.readouterr().out
