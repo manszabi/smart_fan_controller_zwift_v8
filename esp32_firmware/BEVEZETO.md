@@ -13,8 +13,9 @@ program parancsait.
 > fájlkészletet és a tartalmat egyaránt összeveti. Csak ez a bevezető és a
 > commitazonosító helyi fájl. A firmware-repó saját automatizálása, Git-beállításai,
 > `todo` fájlja és korábbi fordításai kimaradnak. A build azonos mindkét helyen.
-> A `sender/run.bat` a főprojektben két szinttel, az önálló repóban egy szinttel
-> feljebb keresi a `.venv` mappát.
+> A `sender/setup_ota.bat` a firmware könyvtárában állítja be a `.venv` környezetet.
+> A `sender/run.bat` ezt keresi először, majd a főprojekt `.venv` mappáját.
+> A telepítő önmagában nem indít OTA-frissítést.
 
 ## Hogyan kapcsolódik a fő programhoz?
 

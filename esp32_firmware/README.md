@@ -531,7 +531,7 @@ staging fájlt (`/update.bin`).
 ## Diagnosztikai eszközök (Python)
 
 A repóban három Python eszköz található (részletek: `TOOLS_README.md`).
-Telepítés: `pip install bleak`.
+Windows alatt futtasd a [sender/setup_ota.bat](sender/setup_ota.bat) fájlt a helyi BLE-környezet beállításához.
 
 | Eszköz | Funkció |
 |---|---|
