@@ -14,7 +14,18 @@ import sys
 import re
 import zlib  # per-part CRC32 (zlib.crc32, egyezik a firmware crc32_zlib-jével)
 
-from bleak import BleakClient, BleakScanner
+try:
+    from bleak import BleakClient, BleakScanner
+except ModuleNotFoundError as exc:
+    if __name__ != "__main__" or exc.name != "bleak":
+        raise
+    print(
+        f'Hiányzik a bleak. Windows alatt futtasd a sender/setup_ota.bat fájlt, '
+        f'majd a run.bat fájlt. Közvetlen indításhoz a telepítőparancs\n'
+        f'  "{sys.executable}" -m pip install "bleak>=3.1.0"',
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 header = """#####################################################################
     ------------------------BLE OTA update---------------------

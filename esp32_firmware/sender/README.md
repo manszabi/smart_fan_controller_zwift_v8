@@ -34,8 +34,17 @@ sikerjelzés utáni bontásra 20 másodpercet vár.
 - `1` – hiba, időtúllépés vagy hiányzó nyugta. Ismétlés előtt ellenőrizd az eszközt.
 - `2` – hibás argumentum, cím vagy hiányzó fájl. `130` – felhasználói megszakítás.
 
-Csak a `run.bat` vár billentyűre. A kilépési kódot továbbadja.
-A Windows-indító a projekt gyökerének `.venv` környezetét használja.
+## Windowsos indítás
+
+1. A `sender` mappában futtasd a `setup_ota.bat` fájlt. Python 3.10 vagy újabb szükséges. A telepítő a firmware mappájában létrehozza vagy újra használja a `.venv` környezetet. Ha a Bleak nem importálható, a telepítéshez internet kell. A telepítő nem indít feltöltést és nem írja át a `run.bat` fájlt.
+2. Várd meg az `OK - bleak` üzenetet. A csomag ellenőrzéséhez nem kell bekapcsolni a vezérlőt.
+3. Ellenőrizd a `run.bat` fájlban a címet és a jelenleg futó firmware PIN-jét. Az alapbeállítás a `sender` mappában lévő `firmware.bin` fájlt küldi. Csak a megfelelő laphoz készült `.ino.bin` alkalmazásképet másold oda ezen a néven.
+4. A feltöltést a `run.bat` indítja. A kiválasztott Python útvonalát kiírja, a kilépési kódot továbbadja.
+
+Az indító először a firmware saját `.venv` mappáját keresi, utána a főprojektét,
+végül a `py -3` vagy `python` parancsot használja. Ha a kiválasztott környezetből
+hiányzik a `bleak`, a feltöltés előtt leáll. A `setup_ota.bat` külön futtatható.
+
 Ellenőrizd a címet és a fájlnevet, az alapértelmezett PIN-t telepítéskor
 cseréld egyedire a firmware-ben és a hozzá kapcsolódó programokban.
 
@@ -77,7 +86,7 @@ Az új firmware első feltöltése USB-n történjen.
 ## Használat
 
 ```bash
-pip install bleak
+python -m pip install "bleak>=3.1.0"
 python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin" --pin 123456
 ```
 

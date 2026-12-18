@@ -2,10 +2,10 @@
 
 ## Installáció
 
-Szükséges Python 3.8+ és a `bleak` BLE könyvtár:
+A Bleak 3.1.0 használatához Python 3.10 vagy újabb szükséges.
 
 ```bash
-pip install bleak
+python -m pip install "bleak>=3.1.0"
 ```
 
 ## Eszközök
@@ -146,9 +146,10 @@ ota_diagnostic.bat firmware.bin
 ## Gyakori Problémák
 
 ### "ModuleNotFoundError: No module named 'bleak'"
-```bash
-pip install bleak
-```
+Windows alatt futtasd a `sender\setup_ota.bat` fájlt. A firmware könyvtárából
+a `.venv\Scripts\python.exe diag_client.py` paranccsal használhatod ugyanazt
+a környezetet. Az [OTA-küldő](sender/README.md#windowsos-indítás) indítója
+automatikusan felismeri ezt a környezetet.
 
 ### Windows: SmartScreen blokkolja a futtatást
 Az "inteligens alkalmazáskezelés" (Windows Defender SmartScreen) blokkolja a letöltött .py és .bat fájlokat.
