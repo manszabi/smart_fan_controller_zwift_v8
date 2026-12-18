@@ -28,20 +28,13 @@ jobs:
       - name: arduino-cli telepítése
         uses: arduino/setup-arduino-cli@v2
 
-      # Az esp32 core (~300 MB) cache-elése a core verzióhoz kötve.
-      - name: ESP32 core cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.arduino15
-          key: arduino15-esp32-3.3.11-onebutton-2.6.1
-
       - name: Toolchain (core + könyvtár)
         run: |
           arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls \
             https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.3.11
+          arduino-cli core install esp32:esp32@4.0.0
           arduino-cli lib install OneButton@2.6.1
 
       - name: Fordítás (a sketch figyelmeztetései hibának számítanak)
@@ -51,7 +44,7 @@ jobs:
           # Csak a SAJÁT forrásunk figyelmeztetéseire bukunk el: egy jövőbeli core-/könyvtár-
           # frissítés zaja ne törje a CI-t olyasmin, amit nem mi javítunk. Így viszont a
           # deprecated API-k (pl. a NimBLE-re váltáskor a BLE2902) azonnal kiderülnek.
-          if grep -E "(FanController_OTA_debug\.ino|FanSafety\.h).*warning:" "build-${{ matrix.target }}.log"; then
+          if grep -E "(FanController_OTA_debug\.ino|FanSafety\.h|FanProtocol\.h).*warning:" "build-${{ matrix.target }}.log"; then
             echo "::error::A sketch figyelmeztetéssel fordult — lásd a fenti sorokat."
             exit 1
           fi

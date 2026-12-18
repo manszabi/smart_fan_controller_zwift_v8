@@ -646,3 +646,11 @@ Az `ota.py` szimulált eszközzel tesztelve (helyes / hibás PIN, zárolás, AUT
 - A főciklus a BLE-sorból olvassa a csomagokat. A puffert és a fájlt kizárólag itt kezeli. Az OTA indításához kikapcsolt kimenetek szükségesek.
 - A méret, sorrend, CRC és fájlírás ellenőrzött. Az elakadt átvitel 30 másodperc után megszakad. A Python-küldő hibakóddal jelzi a sikertelen vagy igazolatlan frissítést.
 - A `build.sh` külön sketch-et és bináris könyvtárat készít C3 és C6 célra.
+
+## v7.20.0 → v7.21.0 — Arduino-ESP32 4.0.0 (2026-12-18)
+
+- Átállás az új `BLE.h` API-ra. Az eszköznév, a GATT-azonosítók, a parancsok, a partíciós tábla és a lábkiosztás változatlanok.
+- A hitelesítés a kapcsolat azonosítójához kötött. Bontáskor a függő bekapcsolási parancsok törlődnek. Hitelesítés nélkül az automatikus fokozat időkorlátja tovább fut.
+- Az ESP-IDF új GPIO-ébresztési API-ja és több egyidejű ébresztési ok kezelése.
+- A `verifyRollbackLater()` megakadályozza a korai jóváhagyást. A próba a BLE indulásakor kezdődik, és a gombos kikapcsolás sem rövidíti le.
+- Mindkét XIAO-cél fordítása 4.0.0-val. Új tesztek a hitelesítéshez, időhatárokhoz, parancsokhoz és a Windows OTA-küldő UUID-ihez.

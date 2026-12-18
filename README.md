@@ -257,7 +257,7 @@ main()
 
 A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed Studio Xiao ESP32-C3/C6**) az [`esp32_firmware/`](esp32_firmware/) könyvtárban található – a kanonikus forrása a külön [manszabi/FanController_OTA_debug](https://github.com/manszabi/FanController_OTA_debug) repó (a két példányt szinkronban kell tartani; magyarázat: `esp32_firmware/BEVEZETO.md`). A Python program ezzel kommunikál BLE-n keresztül; az alábbi paraméterek a kompatibilitáshoz szükségesek.
 
-**Firmware v7.20.0** – főbb jellemzők:
+**Firmware v7.21.0** – főbb jellemzők:
 
 | Paraméter | Érték |
 |-----------|-------|
@@ -267,7 +267,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | Alapértelmezett PIN | `123456` |
 | Parancsformátum | `AUTH:<pin>`, `ROLLER:0/1`, `LEVEL:0` – `LEVEL:3`, `DIAG?`, `DIAGCLR` |
 | Deep sleep timeout | 1 óra inaktivitás után |
-| BLE zóna timeout | 12 perc BLE nélkül, aktív automatikus fokozatnál, visszaállítás után is. Kézi módban és csak a görgő használatakor nem indul el. |
+| BLE zóna timeout | 12 perc hitelesített BLE-kapcsolat nélkül, aktív automatikus fokozatnál, visszaállítás után is. Kézi módban és csak a görgő használatakor nem indul el. |
 | OTA frissítés | BLE-n, CRC32-vel + health-checkkel (`esp32_firmware/sender/ota.py`) |
 
 **Zóna–relé megfeleltetés** (egyszerre mindig csak egy fan-relé aktív):
@@ -279,7 +279,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | 2 | 66% | FAN2 |
 | 3 | 100% | FAN3 |
 
-A [fordítási útmutató](esp32_firmware/README.md#fordítás-build) ESP32 Arduino core 3.3.11 és OneButton 2.6.1 verziót használ. Telepítéskor állíts be egyező, egyedi PIN-t a firmware-ben, a `ble_fan.pin_code` mezőben és a diagnosztikai, illetve OTA-eszközökben. A gyári PIN nyilvános.
+A [fordítási útmutató](esp32_firmware/README.md#fordítás-build) ESP32 Arduino core 4.0.0 és OneButton 2.6.1 verziót használ. Telepítéskor állíts be egyező, egyedi PIN-t a firmware-ben, a `ble_fan.pin_code` mezőben és a diagnosztikai, illetve OTA-eszközökben. A gyári PIN nyilvános.
 
 ## Leállítás
 

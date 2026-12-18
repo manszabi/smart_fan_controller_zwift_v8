@@ -44,3 +44,8 @@ struct OtaProgress {
     return uint32_t(now - last) >= 30000;
   }
 };
+
+// Even a controlled shutdown must wait for this after an OTA boot.
+inline bool otaTrialPassed(uint32_t now, uint32_t started, bool bleReady, bool normal) {
+  return bleReady && normal && uint32_t(now - started) >= 30000;
+}

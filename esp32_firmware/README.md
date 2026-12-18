@@ -3,7 +3,7 @@
 ESP32-C3/C6 alapú **háromfokozatú ventilátor- és görgővezérlő**, BLE-n keresztül
 irányítható, OTA firmware-frissítéssel, és beépített diagnosztikai naplóval.
 
-**Aktuális firmware verzió:** `7.20.0` (2026-12-17)
+**Aktuális firmware verzió:** `7.21.0` (2026-12-18)
 
 > **Fő relé (`RELAY_MAIN`):** ez a relé kapcsolja a **görgőt ÉS a ventilátor tápját**
 > együtt (egy edzéshez kell a görgő; görgő/táp nélkül a ventilátor haszontalan).
@@ -232,7 +232,7 @@ vagy újraindulás nullázza), így újracsatlakozással nem kerülhető meg.
 A `ROLLER:0` törli a függő fokozatváltást is. A 7.20.0 verzió a kikapcsolási
 parancs végrehajtása után `ROLLER_OFF` értesítést küld. Ez szoftveres visszajelzés,
 a reléérintkezők tényleges helyzetét külön kell ellenőrizni.
-A 12 perces védelem kapcsolat nélküli, aktív automatikus fokozatnál indul,
+A 12 perces védelem hitelesített kapcsolat nélküli, aktív automatikus fokozatnál indul,
 hibás reset utáni visszaállításkor is. Kézi módban vagy csak a főrelé
 üzemekor ez az időzítő nem fut.
 
@@ -271,29 +271,23 @@ jelez (zóna OFF, de aktív mérés), vagy a **bootkori relé-önteszt beragadt 
 Az eszköz deep sleepbe lép:
 
 - **gombos hosszú nyomásra** (`button-longpress`),
-- **1 óra tétlenség** után (`idle-timeout`, csak ha nincs BLE és nincs kézi mód),
+- **1 óra tétlenség** után (`idle-timeout`, csak ha nincs hitelesített BLE-kapcsolat és nincs kézi mód),
 - **failsafe** 10 mp után (`failsafe-timeout`).
 
 > **Mi számít „aktivitásnak" (a tétlenség-időzítő nullázásához):** a **fő relé be**
-> ÉS megy a ventilátor — automatikus (BLE) módban **élő BLE-kapcsolattal**
-> (`mainActive && bleConnected && currentZone≠0`), kézi módban anélkül is
+> ÉS megy a ventilátor — automatikus (BLE) módban **hitelesített BLE-kapcsolattal**
+> (`mainActive && session.ready() && currentZone≠0`), kézi módban anélkül is
 > (`mainActive && manualMode && manualZoneIndex≠0`). A fő relé/görgő futása
 > önmagában (ventilátor nélkül) **nem** számít aktivitásnak.
 
 Ébresztés: a **gomb** (GPIO low) megnyomásával.
 
-A `enterDeepSleep()` alvás előtt gondosan „lecsöndesíti" a rendszert, hogy
-elkerülje az INT_WDT(5) watchdog-resetet ébredéskor:
+Az `enterDeepSleep()` a következő sorrendben állítja le az eszközt.
 
-1. OTA health-check (ha `PENDING_VERIFY`): a firmware **VALID**-ra jelölése
-2. BLE lecsatlakozás → **500 ms**, advertising stop → **300 ms**
-3. **állapot-nullázás + relék ki** (`deactivateMain()` + `persistRelayStateOff()` +
-   `disableRelays()`) → **200 ms** (GPIO settle) — lásd alább
-4. LED-ek ki → **200 ms** (GPIO settle)
-5. korábbi wakeup-források törlése (`esp_sleep_disable_wakeup_source(ALL)`),
-   a gomb lába `INPUT_PULLUP`-ra, majd a gomb GPIO wakeup beállítása
-6. **kimenetek rögzítése** (`relayPadsHoldEnable()`) — lásd alább
-7. **500 ms** végső stabilizáció → `esp_deep_sleep_start()`
+1. Kikapcsolja a főrelét és a ventilátort, törli a mentett aktív állapotot, letiltja a relék tápját.
+2. Megállítja a BLE-hirdetést és bontja a kapcsolatot. Kikapcsolja a LED-eket.
+3. Ha a gombot az OTA-próba alatt nyomtad meg, kikapcsolt kimenetekkel kivárja a próba végét.
+4. Beállítja a gombos ébresztést, rögzíti a kimeneteket és elalszik. Ha az ébresztés beállítása hibát ad, ébren marad, és gombnyomásra újraindul.
 
 #### Kimenetek rögzítése alvás alatt (pad-hold, `[FIX-ESP-55]`)
 
@@ -318,9 +312,7 @@ alvás alatt is tartja. A firmware minden alvás előtt rögzíti az 5 relé-lá
 
 > A hold csak a **kimenetet** rögzíti — a bemeneti út él, ezért a **gombos
 > GPIO-ébresztés** (a pad bemenetéről, `RTC_CNTL_GPIO_WAKEUP_REG`) változatlanul
-> működik. A `gpio_deep_sleep_hold_en()` deklarációs feltétele core-verziónként
-> eltér (IDF 5.3 vs. 5.5), ezért a firmware mindkét változatot lefedi — így a
-> rögzítés `esp32:esp32@3.1.x` és `@3.3.x` alatt is életbe lép.
+> működik. A fordítás a chip képességei alapján választja ki a megfelelő rögzítést.
 
 #### Az alvás „kontrollált kikapcsolás" (`[FIX-ESP-56]`)
 
@@ -490,9 +482,9 @@ A frissítés a dedikált OTA BLE szolgáltatáson keresztül történik. Védel
 - **Rollback health-check**: a bootloaderben engedélyezett app-rollback
   (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`) mellett az újonnan feltöltött firmware
   `PENDING_VERIFY` állapotban indul. A firmware **csak ~30 s stabil futás után**
-  (`OTA_VERIFY_HEALTHY_MS`), vagy egy kontrollált deep sleep előtt jelöli magát
-  érvényesnek. Ha addig boot- vagy futáshiba (panic/watchdog/brownout) miatt
-  újraindul, a bootloader **automatikusan visszagörget az előző jó verzióra**.
+  jelöli magát érvényesnek. Az idő a BLE-szerver sikeres indulásától számít.
+  A próba idején új OTA nem indítható. Hibavédelmi módban nincs jóváhagyás. Ha addig boot- vagy futáshiba (panic/watchdog/brownout) miatt
+  újraindul, a visszagörgetést támogató bootloader visszaállítja az előző érvényes képet, ha van ilyen.
   (USB-flashelt buildnél az állapot `UNDEFINED`, ekkor a health-check nem aktív.)
   A health-check sikere a **soros logba** kerül, a diag.log-ba **nem** (csak hibák).
 
@@ -560,23 +552,20 @@ python3 ota_diagnostic.py FanController_OTA_debug.ino.bin
 
 ## Fordítás (build)
 
-A projekt **Seeed XIAO ESP32-C3** és **ESP32-C6** boardra fordul, **ESP32 Arduino
-core 3.3.11**-mal és a **OneButton** könyvtárral, a `partitions_custom.csv` custom
-partícióval. A pinkiosztást a firmware a cél-chip szerint automatikusan választja.
+A 7.21.0 az **Arduino-ESP32 4.0.0** csomaghoz és a **OneButton 2.6.1** könyvtárhoz készült.
+A 3.x-es core nem támogatott. A `BLE.h` a 4.0.0 része. Külön BLE-könyvtár telepítése ütközést okozhat.
 
-> **BLE stack: NimBLE (core 3.3.x).** A 3.3-as core-tól az `esp32:esp32` alapértelmezett
-> BLE stackje **NimBLE** (a 3.1.x-ben még Bluedroid volt) — a `BLE` könyvtár API-ja
-> ugyanaz, a megvalósítás nem. Ami ebből a firmware-t érinti:
-> - a **CCCD (0x2902)** leírót NimBLE **automatikusan** létrehozza a `NOTIFY` property
->   mellé; a kézi `BLE2902` ott `[[deprecated]]`, ezért csak Bluedroid alatt fordul bele
->   (`#if !defined(CONFIG_NIMBLE_ENABLED)`, `[FIX-ESP-61]`);
-> - a **kapcsolat-azonosító** (`conn_handle`) NimBLE alatt nem garantáltan `0`, ezért a
->   bontás `pServer->getConnId()`-vel megy (`[FIX-ESP-58]`);
-> - a firmware **jóval kisebb**: C3 ~1 146 KB → ~686 KB, C6 ~1 221 KB → ~788 KB, és
->   számottevően több a szabad heap.
->
-> A forrás **mindkét stackkel** fordul (a fenti feltétel a NimBLE hiányát nézi), a CI
-> viszont a 3.3.11-et fordítja.
+### Arduino IDE Windows alatt
+
+1. A Boards Managerben telepítsd az **esp32 by Espressif Systems 4.0.0** csomagot. Válaszd a tényleges lapot (`XIAO_ESP32C3` vagy `XIAO_ESP32C6`). A Library Managerben telepítsd a **OneButton 2.6.1** verziót.
+2. A `FanController_OTA_debug` mappába másold a `FanController_OTA_debug.ino`, `FanSafety.h` és `FanProtocol.h` fájlokat, valamint a `partitions_custom.csv` fájlt **`partitions.csv`** néven. A régi `build` mappát hagyd ki. Nyisd meg az új `.ino` fájlt.
+3. Cseréld a nyilvános `BLE_AUTH_PIN` értéket saját PIN-re, és állítsd be ugyanazt a PC-n. A PIN önmagában nem titkosítja a BLE-forgalmat.
+4. Első átálláskor USB-s feltöltés javasolt, hogy a bootloader és a partíciós tábla is frissüljön. Előtte mentsd a szükséges adatokat. OTA-val csak az alkalmazás frissül. A 3.x-es bootloaderrel való átállást külön kell igazolni a hardveren.
+5. Először terhelés nélkül ellenőrizd a nyugalmi reléállapotot, a gombos ébresztést, a hitelesítést és újracsatlakozást, a fokozatváltást, a `ROLLER_OFF` választ és az alvást. Ezután teszteld a megszakított és a sikeres OTA-t, majd legalább 30 másodperc után a `[ver]` bejegyzést.
+
+A 4.0.0-s [BLE-szerver](https://github.com/espressif/arduino-esp32/blob/4.0.0/libraries/BLE/examples/Server/Server.ino) az értesítésekhez automatikusan biztosítja a CCCD-t. A kliens az AUTH előtt iratkozzon fel. A firmware az adott kapcsolatra küld választ. Az [Arduino indulási kódjának](https://github.com/espressif/arduino-esp32/blob/4.0.0/cores/esp32/esp32-hal-misc.c) `verifyRollbackLater()` függvényével halasztja el az OTA jóváhagyását.
+
+### Arduino CLI
 
 A firmware könyvtárából futtasd a parancsokat. Az Arduino CLI telepítése után
 az ESP32 indexet egyszer kell hozzáadni.
@@ -584,7 +573,7 @@ az ESP32 indexet egyszer kell hozzáadni.
 ```bash
 arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
 arduino-cli core update-index
-arduino-cli core install esp32:esp32@3.3.11
+arduino-cli core install esp32:esp32@4.0.0
 arduino-cli lib install OneButton@2.6.1
 TARGET=c3 ./build.sh
 TARGET=c6 ./build.sh
@@ -616,9 +605,9 @@ A régi, verziókezelt `build/esp32.esp32.*` állományok korábbi kiadásokhoz 
 | `RELAY_TEST_ON_MS` / `RELAY_TEST_GAP_MS` | 120 / 60 ms | bootkori relé-önteszt: relé ON / szünet |
 | `NVS_SAVE_STABLE_MS` | 30 000 ms | NVS-írás előtti stabilitási idő |
 | `INACTIVITY_MS` | 3 600 000 ms (1 óra) | tétlenségi deep sleep |
-| `BLE_ZONE_TIMEOUT_MS` | 720 000 ms (12 perc) | BLE-kapcsolat nélküli fokozat-időkorlát |
+| `BLE_ZONE_TIMEOUT_MS` | 720 000 ms (12 perc) | Hitelesített BLE-kapcsolat nélküli fokozat-időkorlát |
 | `FAILSAFE_TIMEOUT_MS` | 10 000 ms | failsafe → deep sleep |
-| `MAX_AUTH_ATTEMPTS` / lockout | 5 / 60 000 ms | BLE auth védelem |
+| `FanSession::maxAttempts` / `lockoutMs` | 5 / 60 000 ms | BLE auth védelem |
 | `LOW_HEAP_THRESHOLD` | 20 000 byte | lowmem napló küszöb |
 
 ---
@@ -630,6 +619,7 @@ A teljes, részletes változás-napló ([MOD-x] / [FIX-ESP-x] bejegyzésekkel):
 
 | Verzió | Változás |
 | --- | --- |
+| **7.21.0** | Arduino-ESP32 4.0.0, kapcsolatonkénti BLE-kezelés, új GPIO-ébresztési API és 30 másodperces OTA-próba. |
 | **7.20.0** | Visszaállított fokozat időzítése, `ROLLER_OFF`, soros OTA-feldolgozás, időkorlát, hibakódok és hordozható C3/C6 build. |
 | **7.19.0** | **BLE-biztonság + OTA-újraindulás.** `[FIX-ESP-66]` **Az OTA-karakterisztika eddig PIN nélkül is mindent elfogadott**: a közelből bárki feltölthetett és telepíttethetett firmware-t, formázhatta vagy törölhette a fájlrendszert. Most ugyanaz az `AUTH:<pin>` kell hozzá (a `ffe1`-en, ugyanabban a kapcsolatban), mint a ventilátor-parancsokhoz; enélkül minden vezérlő-csomagra `0x0F "ERR: AUTH_REQUIRED"` a válasz. **A `sender/ota.py` ezt mostantól automatikusan elküldi** (`--pin`, alapért. `123456`). `[FIX-ESP-67]` **A hibás-PIN zárolás újracsatlakozással kijátszható volt**: bontáskor a számláló és a zárolás is nullázódott. Most csak a zárolás lejárta, sikeres AUTH vagy újraindulás nulláz → legfeljebb 5 próba percenként. `[FIX-ESP-68]` **Sikeres OTA után elmaradhatott az újraindulás**: ha a kliens az eredmény utáni 5 s-on belül bontott, a bontás-kezelő „megszakadt OTA"-nak vette és törölte az ütemezett rebootot → a régi firmware futott tovább. Most a bontás ilyenkor azonnali újraindulást vált ki. |
 | **7.18.0** | `[FIX-ESP-65]` **SPIFFS → LittleFS** a `spiffs` partíción (a partíciós tábla változatlan: a `LittleFS.begin()` alapból ezt a címkét keresi). Indok: **áramszünet-biztos** copy-on-write írás (az eszköz pont brownout/WDT után, bootkor naplóz, és OTA alatt ~0,7 MB-ot stagel), és a SPIFFS ~75–80% telítettség fölötti drasztikus lassulásának elkerülése. A mount kétlépcsős lett: előbb formázás nélkül, és ha nem csatolható, formázás **+ napló** (`[fs] mount failed -> formatted`) — így a váltás egyszeri formázása és egy későbbi fájlrendszer-sérülés is látszik. **Frissítéskor a régi `diag.log` egyszer elveszik.** Ár: +6,6 kB flash, +120 B statikus RAM. |

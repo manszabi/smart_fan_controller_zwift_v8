@@ -1,7 +1,7 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
 # FanController_OTA_debug fordítása Seeed XIAO ESP32-C3 vagy ESP32-C6 boardra.
-# Előfeltétel: arduino-cli + esp32 core 3.3.11 + OneButton 2.6.1, lásd a
+# Előfeltétel: arduino-cli + esp32 core 4.0.0 + OneButton 2.6.1, lásd a
 # README „Fordítás (build)" fejezetét.
 #
 # Cél kiválasztása a TARGET környezeti változóval (alapértelmezett: c3):
@@ -36,7 +36,7 @@ echo "Build target: $TARGET ($FQBN)"
 BUILD="$SKETCH_DIR/build/$TARGET"
 SKETCH="$BUILD/FanController_OTA_debug"
 mkdir -p "$SKETCH"
-cp "$SKETCH_DIR/FanController_OTA_debug.ino" "$SKETCH_DIR/FanSafety.h" "$SKETCH/"
+cp "$SKETCH_DIR/FanController_OTA_debug.ino" "$SKETCH_DIR/FanSafety.h" "$SKETCH_DIR/FanProtocol.h" "$SKETCH/"
 cp "$SKETCH_DIR/partitions_custom.csv" "$SKETCH/partitions.csv"
 
 arduino-cli compile \

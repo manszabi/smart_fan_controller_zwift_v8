@@ -4,10 +4,15 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include "FanSafety.h"
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
+#include "FanProtocol.h"
+#include <esp_arduino_version.h>
+#if ESP_ARDUINO_VERSION_MAJOR != 4
+#error "FanController requires esp32 by Espressif Systems 4.x (tested with 4.0.0)"
+#endif
+#if !defined(CONFIG_IDF_TARGET_ESP32C3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+#error "Select XIAO_ESP32C3 or XIAO_ESP32C6"
+#endif
+#include <BLE.h>
 #include <OneButton.h>
 #include "esp_sleep.h"
 #include "esp_task_wdt.h"
@@ -72,8 +77,8 @@
 #endif
 
 // ===================== VERSION INFO =====================
-#define FIRMWARE_VERSION "7.20.0"
-#define FIRMWARE_DATE "2026-12-17"
+#define FIRMWARE_VERSION "7.21.0"
+#define FIRMWARE_DATE "2026-12-18"
 
 // ===================== PINS =====================
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -181,10 +186,7 @@ const unsigned long DIAG_CHUNK_INTERVAL = 25;  // ms két csomag között (BLE f
 #define OTA_CHARACTERISTIC_UUID_RX "fb1e4002-54ae-4a28-9f74-dfccb248601d"
 #define OTA_CHARACTERISTIC_UUID_TX "fb1e4003-54ae-4a28-9f74-dfccb248601d"
 
-static BLECharacteristic* pOtaTx = nullptr;
-static BLECharacteristic* pOtaRx = nullptr;
-
-static std::atomic<bool> otaDeviceConnected{false};                 // BLE OTA-kliens csatlakozva
+static BLECharacteristic otaTx;
 static bool otaSendSize = true;                         // küldjük-e a flash-méretet a kliensnek
 static bool otaWriteFile = false;                       // ellenőrzésre és kiírásra váró part
 static int otaWriteLen = 0;                             // [FIX-ESP-38] az aktuális part hossza (egy buffer)
@@ -205,26 +207,19 @@ unsigned long otaRebootAt = 0;
 
 // [OTA health-check] true: frissen OTA-zott, még meg nem erősített (PENDING_VERIFY) firmware fut
 bool otaPendingVerify = false;
-const unsigned long OTA_VERIFY_HEALTHY_MS = 30000;  // OTA health-check: ennyi stabil futás után validál
+static bool sleepAfterVerification = false;
 
 bool otaInstallWaiting = false;
 unsigned long otaInstallWaitUntil = 0;
 
-volatile bool diagRequested = false;       // DIAG? parancs érkezett
-volatile bool diagClearRequested = false;  // DIAGCLR parancs érkezett
+std::atomic<bool> diagRequested{false};       // DIAG? parancs érkezett
+std::atomic<bool> diagClearRequested{false};  // DIAGCLR parancs érkezett
 bool diagStreaming = false;                // épp streamelünk-e
 File diagFile;                             // nyitott naplófájl streamelés alatt
 unsigned long diagLastChunk = 0;           // utolsó csomag ideje
 
 // ===================== FAN / BLE STRUCTS =====================
 portMUX_TYPE zoneMux = portMUX_INITIALIZER_UNLOCKED;
-
-struct BleCommand {
-  bool hasCommand;
-  int zone;
-  bool hasMainCommand;
-  int mainCommand;
-};
 
 enum SystemState {
   STATE_NORMAL,
@@ -262,31 +257,14 @@ const unsigned long BLE_ZONE_TIMEOUT_MS = 720000;  // BLE elszállás után 12 p
 
 // ===================== BLE AUTH =====================
 #define BLE_AUTH_PIN "123456"
-// [MOD-24] A PIN hossza fordítási időben ismert (string literál). Eddig minden egyes
-// BLE-parancs egy `String correctPin = BLE_AUTH_PIN;` heap-allokációval indult, csak
-// azért, hogy a .length() > 0 eldőljön. (A korábbi `#if !defined(BLE_AUTH_PIN)` őr
-// halott volt: a makró egy sorral fentebb mindig definiált — az ÜRES PIN-t akarta
-// elkapni, amit valójában a setup() static_assert-je ellenőriz.)
-static constexpr bool BLE_AUTH_REQUIRED = (sizeof(BLE_AUTH_PIN) > 1);
-#define MAX_AUTH_ATTEMPTS 5         // ennyi hibás PIN után zárolás (brute-force ellen)
-#define AUTH_LOCKOUT_TIME_MS 60000  // 60 s zárolás a hibás kísérletek után
-
-bool isAuthenticated = false;
-// [FIX-ESP-67] A hibás-PIN számláló és a zárolás NEM kapcsolathoz kötött: bontáskor
-// eddig mindkettő nullázódott, így 4 rossz PIN → bontás → újracsatlakozás végtelen
-// próbálgatást engedett (a 60 s-os zárolás sosem ütött be). Most csak a zárolás
-// LEJÁRTA (vagy sikeres AUTH / újraindulás) nulláz → legfeljebb 5 próba percenként.
-int authAttempts = 0;
-bool authLocked = false;  // külön flag: a millis()==0 pillanatban indult zárolás se vesszen el
-unsigned long lockoutStart = 0;
-
-// ===================== BLE ÁLLAPOT =====================
-BLEServer* pServer = NULL;
-BLECharacteristic* pCharacteristic = NULL;
-volatile bool bleConnected = false;
-volatile bool bleEnabled = true;
-volatile bool bleNeedsRestart = false;
-volatile unsigned long bleRestartTime = 0;
+static FanSession session;
+static BLEServer server;
+static BLEAdvertising advertising;
+static BLECharacteristic fanChar;
+static std::atomic<bool> bleEnabled{true};
+static bool bleReady = false;
+static uint32_t bleReadyAt = 0;
+static uint32_t lastAdvertiseCheck = 0;
 
 OneButton button(BUTTON_PIN, true, true);
 
@@ -403,7 +381,6 @@ void checkFanRelayMismatch();  // [FIX-ESP-29] elvárt vs. mért → failsafe
 #endif
 void failSafeMode();
 void ota_boot_flow();
-void otaInitService(BLEServer* server);
 void otaLoop();
 void diagLog(const char* line);
 void handleDiagRequest();
@@ -429,18 +406,11 @@ void printBootDiag();  // [FIX-ESP-28]
 // (RTC_CNTL_GPIO_WAKEUP_REG, a pad bemenetéről) változatlanul működik.
 #if DEEP_SLEEP_PAD_HOLD
 
-// Kell-e a globális deep sleep hold a láb-szintű mellé? A `gpio_deep_sleep_hold_en()`
-// DEKLARÁCIÓS feltétele core-verziónként eltér, ezért mindkettőt lefedjük:
-//   IDF 5.3 (core 3.1.x):  SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP && !SOC_..._SINGLE_...
-//   IDF 5.5 (core 3.3.x):  !SOC_..._SINGLE_...   (a HOLD_IO_IN_DSLP cap megszűnt)
-// Ha csak az egyiket néznénk, a másik core-on a hívás NÉMÁN kimaradna (C3-on a
-// rögzítés nem lépne életbe) vagy fordítási hibát adna.
+// IDF 6: C6 supports per-pin hold in deep sleep. C3 also needs global hold.
 #if defined(SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP) && SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
 #define PAD_HOLD_NEEDS_GLOBAL_DSLP 0  // C6: a láb-szintű hold alvás alatt is tart
-#elif !defined(SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP) || SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP
-#define PAD_HOLD_NEEDS_GLOBAL_DSLP 1  // C3: kell a globális deep sleep hold is
 #else
-#error "A cel chip nem tamogatja a deep sleep pad-holdot -> allitsd DEEP_SLEEP_PAD_HOLD 0-ra"
+#define PAD_HOLD_NEEDS_GLOBAL_DSLP 1  // C3: kell a globális deep sleep hold is
 #endif
 
 static const gpio_num_t HOLD_PINS[] = {
@@ -525,8 +495,35 @@ static_assert(pinCount(USED_PIN_MASK) == USED_PIN_TOTAL,
 // A gombnak deep sleepbol kell ebresztenie — erre csak a chip RTC/LP-kepes labai
 // alkalmasak (C3: GPIO0-5, C6: GPIO0-7). Rossz lab valasztasa eseten az eszkoz
 // egyszeruen nem ebredne fel; ez fordituskor derul ki.
-static_assert((SOC_GPIO_DEEP_SLEEP_WAKE_VALID_GPIO_MASK & pinBit(BUTTON_PIN)) != 0,
+static_assert((SOC_GPIO_HP_PERIPH_PD_SLEEP_WAKEABLE_MASK & pinBit(BUTTON_PIN)) != 0,
               "BUTTON_PIN nem tud deep sleepbol ebreszteni ezen a chipen!");
+
+// Do not let initArduino() mark an untested OTA image valid before setup().
+extern "C" bool verifyRollbackLater() { return true; }
+
+// Send the exact payload. Core 4's templated setValue(const T&) may otherwise
+// transmit a C pointer or a terminating NUL. Never overwrite an incoming write.
+static bool notifyPeer(BLECharacteristic& chr, const uint8_t* data, size_t len) {
+  const uint16_t peer = session.peer();
+  return bleEnabled && chr && peer != FanSession::none && chr.isSubscribed(peer) &&
+         bool(chr.notify(peer, data, len));
+}
+
+static bool fanReply(const uint8_t* data, size_t len) {
+  return notifyPeer(fanChar, data, len);
+}
+
+static bool fanReply(const char* message) {
+  return fanReply(reinterpret_cast<const uint8_t*>(message), strlen(message));
+}
+
+static bool otaReply(const uint8_t* data, size_t len) {
+  return notifyPeer(otaTx, data, len);
+}
+
+static bool otaReply(const String& result) {
+  return otaReply(reinterpret_cast<const uint8_t*>(result.c_str()), result.length());
+}
 
 bool otaIsRunning() {
   return (otaMode != OTA_NORMAL_MODE);
@@ -584,10 +581,9 @@ static void otaAbort(const String& msg) {
   char e[80];
   snprintf(e, sizeof(e), "[ota] abort: %.60s", msg.c_str());
   diagLog(e);
-  if (pOtaTx) {
+  if (otaTx) {
     String result = String((char)OTA_TX_RESULT) + "ERR: " + msg;
-    pOtaTx->setValue(result.c_str());
-    pOtaTx->notify();
+    otaReply(result);
     delay(200);
   }
   if (FLASH.exists("/update.bin")) FLASH.remove("/update.bin");
@@ -633,7 +629,7 @@ void ota_boot_flow() {
   DBG_P(" address=0x");
   DBG_VLN(running->address, HEX);
 
-  if (running != boot) {
+  if (boot && running != boot) {
     DBG_P("Boot partition: type=");
     DBG_V(boot->type);
     DBG_P(" subtype=");
@@ -665,7 +661,7 @@ void ota_boot_flow() {
     DBG(")");
 #endif
 
-    // Health-check: NE validáljuk most — a loop/enterDeepSleep majd, stabil futás után (itt a fájlrendszer sincs még felcsatolva)
+    // Health-check: NE validáljuk most — a loop majd, stabil futás után (itt a fájlrendszer sincs még felcsatolva)
     if (state == ESP_OTA_IMG_PENDING_VERIFY) {
       otaPendingVerify = true;
       DBG("PENDING_VERIFY → health-check: validalas stabil futas utan");
@@ -679,9 +675,8 @@ void ota_boot_flow() {
 }
 
 void sendOtaResult(const String& result) {  // [MOD-25] volt: érték szerint (másolat hívásonként)
-  if (!pOtaTx) return;
-  pOtaTx->setValue(result.c_str());
-  pOtaTx->notify();
+  if (!otaTx) return;
+  otaReply(result);
   delay(200);
 }
 
@@ -819,7 +814,7 @@ bool performUpdate(Stream& updateSource, size_t updateSize) {
 
   result += "OTA done\n";
 
-  if (otaDeviceConnected) {
+  if (session.connected()) {
     DBG("BLE connected → sending OTA result + scheduling reboot");
     sendOtaResult(result);
     otaPendingReboot = true;
@@ -844,234 +839,87 @@ void updateFromFS(fs::FS& fs) {
   if (!installed) otaResetState();
 }
 
-class MyServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* pServer) {
-    bleConnected = true;
-    otaDeviceConnected = true;
-    DBG("BLE connected");
-  };
+// The server does not automatically re-advertise. loop() first closes files
+// and resets the old transfer, then starts advertising after the guard time.
+static void onFanConnect(BLEServer&, const BLEConnInfo& conn) {
+  session.connect(conn.getHandle());
+}
 
-  void onDisconnect(BLEServer* pServer) {
-    bleConnected = false;
-    otaDeviceConnected = false;
-    isAuthenticated = false;
-    // [FIX-ESP-67] authAttempts / authLocked / lockoutStart szándékosan MARAD.
-    DBG("BLE disconnected");
+static void onFanDisconnect(BLEServer&, const BLEConnInfo& conn, uint8_t) {
+  if (!session.owns(conn.getHandle())) return;
+  // Block re-advertising before making the handle available again.
+  otaDisconnected = true;
+  session.disconnect(conn.getHandle());
+  portENTER_CRITICAL(&bleCmdMux);
+  bleCmd.discardStarts();
+  portEXIT_CRITICAL(&bleCmdMux);
+  diagRequested = false;
+  diagClearRequested = false;
+}
 
-    if (diagStreaming) {
-      if (diagFile) diagFile.close();
-      diagStreaming = false;
-    }
-    diagRequested = false;
-    diagClearRequested = false;
-
-    otaDisconnected = true;  // loop() handles abort or post-install reboot
-
-    if (bleEnabled) {
-      portENTER_CRITICAL(&bleCmdMux);
-      bleNeedsRestart = true;
-      bleRestartTime = 0;
-      portEXIT_CRITICAL(&bleCmdMux);
-    }
+static void onFanWrite(BLECharacteristic& chr, const BLEConnInfo& conn) {
+  // Core 4 stores the last write in the readable characteristic. Clear it
+  // immediately, including malformed/rejected writes that may contain a PIN.
+  size_t len = 0;
+  const uint8_t* data = chr.getValue(&len);
+  char cmd[40];
+  const bool valid = copyCommand(cmd, data, len);
+  chr.setValue(String());
+  const uint16_t id = conn.getHandle();
+  if (!valid || !bleEnabled || !session.owns(id) || otaIsRunning()) return;
+  if (strncmp(cmd, "AUTH:", 5) == 0) {
+    fanReply(session.authenticate(id, cmd + 5, BLE_AUTH_PIN, millis()));
+    return;
   }
-};
+  if (!session.authorized(id)) {
+    fanReply("AUTH_REQUIRED");
+    return;
+  }
 
-// ===================== FAN CHARACTERISTIC CALLBACKS =====================
-class MyCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pCharacteristic) {
-    if (!bleConnected || otaIsRunning()) {
-      DBG("BLE cmd rejected (no conn or OTA)");
-      return;
-    }
-
-    String val = pCharacteristic->getValue();
-    val.trim();
-
-    if (val.length() == 0) return;
-
-    DBG_P("BLE cmd: ");
-    if (val.startsWith("AUTH:")) {
-      DBG("AUTH:****");
-    } else {
-      DBG_VLN(val);
-    }
-
-    if (val.startsWith("AUTH:")) {
-      if (authLocked) {
-        if (millis() - lockoutStart < AUTH_LOCKOUT_TIME_MS) {  // wrap-safe (unsigned)
-          DBG("Auth locked");
-          pCharacteristic->setValue("AUTH_LOCKED");
-          pCharacteristic->notify();
-          return;
-        }
-        // [FIX-ESP-67] lejárt a zárolás → új 5 próbás keret
-        authLocked = false;
-        authAttempts = 0;
-      }
-
-      // [MOD-24] Összehasonlítás a már meglévő `val` puffere felett, substring-allokáció
-      // nélkül. Az ág feltétele (startsWith("AUTH:")) garantálja a legalább 5 karaktert,
-      // így a +5 offset legrosszabb esetben a lezáró NUL-ra mutat (üres PIN → nem egyezik).
-      const char* receivedPin = val.c_str() + 5;
-
-      if (!BLE_AUTH_REQUIRED || strcmp(receivedPin, BLE_AUTH_PIN) == 0) {
-        isAuthenticated = true;
-        authAttempts = 0;
-        DBG("Auth OK");
-        pCharacteristic->setValue("AUTH_OK");
-        pCharacteristic->notify();
+  const int zone = commandDigit(cmd, "LEVEL:", 3);
+  const int roller = commandDigit(cmd, "ROLLER:", 1);
+  if (zone >= 0 || roller >= 0) {
+    portENTER_CRITICAL(&bleCmdMux);
+    if (bleEnabled && !otaIsRunning()) {
+      if (zone >= 0) {
+        bleCmd.zone = zone;
+        bleCmd.hasCommand = true;
       } else {
-        authAttempts++;
-        DBG("Auth failed");
-        if (authAttempts >= MAX_AUTH_ATTEMPTS) {
-          authLocked = true;
-          lockoutStart = millis();
-          DBG("Auth lockout");
-          pCharacteristic->setValue("AUTH_LOCKED");
-        } else {
-          pCharacteristic->setValue("AUTH_FAIL");
-        }
-        pCharacteristic->notify();
+        bleCmd.mainCommand = roller;
+        bleCmd.hasMainCommand = true;
       }
-
-    } else if (val.startsWith("LEVEL:")) {
-      if (BLE_AUTH_REQUIRED && !isAuthenticated) {  // [MOD-24] allokáció-mentes
-        DBG("LEVEL rejected (no auth)");
-        pCharacteristic->setValue("AUTH_REQUIRED");
-        pCharacteristic->notify();
-        return;
-      }
-
-      if (val.length() != 7 || !isDigit(val.charAt(6))) {
-        DBG("Invalid zone value");
-        return;
-      }
-
-      int zone = val.charAt(6) - '0';
-
-      if (zone > 3 || zone < 0) {
-        DBG("Zone out of range");
-        return;
-      }
-
-      portENTER_CRITICAL(&bleCmdMux);
-      if (otaIsRunning()) {
-        portEXIT_CRITICAL(&bleCmdMux);
-        return;
-      }
-      bleCmd.zone = zone;
-      bleCmd.hasCommand = true;
-      portEXIT_CRITICAL(&bleCmdMux);
-
-      DBG_P("Zone queued: ");
-      DBG_VLN(zone);
-
-    } else if (val.startsWith("ROLLER:")) {
-      if (BLE_AUTH_REQUIRED && !isAuthenticated) {  // [MOD-24] allokáció-mentes
-        DBG("ROLLER rejected (no auth)");
-        pCharacteristic->setValue("AUTH_REQUIRED");
-        pCharacteristic->notify();
-        return;
-      }
-
-      if (val.length() != 8 || !isDigit(val.charAt(7))) {
-        DBG("Invalid roller value");
-        return;
-      }
-
-      int mainCmd = val.charAt(7) - '0';
-
-      if (mainCmd != 0 && mainCmd != 1) {
-        DBG("Roller must be 0/1");
-        return;
-      }
-
-      portENTER_CRITICAL(&bleCmdMux);
-      if (otaIsRunning()) {
-        portEXIT_CRITICAL(&bleCmdMux);
-        return;
-      }
-      bleCmd.mainCommand = mainCmd;
-      bleCmd.hasMainCommand = true;
-      portEXIT_CRITICAL(&bleCmdMux);
-
-      DBG_P("Roller queued: ");
-      DBG_VLN(mainCmd);
-
-    } else if (val.startsWith("DIAG?")) {
-      if (BLE_AUTH_REQUIRED && !isAuthenticated) {  // [MOD-24] allokáció-mentes
-        DBG("DIAG rejected (no auth)");
-        pCharacteristic->setValue("AUTH_REQUIRED");
-        pCharacteristic->notify();
-        return;
-      }
-      diagRequested = true;
-      DBG("Diag log requested");
-
-    } else if (val.startsWith("DIAGCLR")) {
-      if (BLE_AUTH_REQUIRED && !isAuthenticated) {  // [MOD-24] allokáció-mentes
-        DBG("DIAGCLR rejected (no auth)");
-        pCharacteristic->setValue("AUTH_REQUIRED");
-        pCharacteristic->notify();
-        return;
-      }
-      diagClearRequested = true;
-      DBG("Diag clear requested");
-
-    } else {
-      DBG("Unknown BLE cmd");
     }
+    portEXIT_CRITICAL(&bleCmdMux);
+  } else if (strcmp(cmd, "DIAG?") == 0) {
+    diagRequested = true;
+  } else if (strcmp(cmd, "DIAGCLR") == 0) {
+    diagClearRequested = true;
   }
-};
+}
 
-// ===================== OTA CHARACTERISTIC CALLBACKS =====================
-class OtaCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pCharacteristic) {
-    uint8_t* pData = pCharacteristic->getData();
-    // [MOD-23] getLength() a getValue().length() helyett: a getValue() String-et ad
-    // vissza ÉRTÉK szerint, azaz minden egyes OTA-csomagra heap-allokáció + másolás
-    // (~11 500 csomag / 1,1 MB firmware). A getData()/getLength() ugyanazt a puffert
-    // éri el másolás nélkül. `int`-ként tartjuk: a lenti `len - 2` előjeles kell legyen.
-    const int len = (int)pCharacteristic->getLength();
-    if (pData == NULL || len == 0) return;
-
-    OTA_DBG("OTA packet");
-
-    // [FIX-ESP-66] Az OTA-karakterisztika eddig AUTH nélkül is mindent elfogadott:
-    // a közelből bárki feltölthetett/telepíttethetett firmware-t, formázhatta vagy
-    // törölhette a fájlrendszert. Mostantól ugyanaz a PIN kell, mint a fan-parancsokhoz
-    // (AUTH:<pin> a ffe1 karakterisztikán, ugyanabban a kapcsolatban). A választ csak a
-    // vezérlő-csomagokra küldjük, a 0xFB adat-darabokra nem (ne árasszuk el a notify-t).
-    if (BLE_AUTH_REQUIRED && !isAuthenticated) {
-      if (pData[0] != OTA_RX_PART_CHUNK) {
-        DBG_P("OTA cmd rejected (no auth), cmd=0x");
-        DBG_VLN(pData[0], HEX);
-        if (pOtaTx) {
-          String result = String((char)OTA_TX_RESULT) + "ERR: AUTH_REQUIRED";
-          pOtaTx->setValue(result.c_str());
-          pOtaTx->notify();
-        }
-      }
-      return;
-    }
-
-    if (!otaFrames || otaDisconnected || !otaDeviceConnected) return;
-    OtaFrame frame;
-    if (len > (int)sizeof(frame.data)) {
-      otaOverflow = true;
-      return;
-    }
-    frame.len = len;
-    memcpy(frame.data, pData, len);
-    if (xQueueSend(otaFrames, &frame, 0) != pdTRUE) otaOverflow = true;
+static void onOtaWrite(BLECharacteristic& chr, const BLEConnInfo& conn) {
+  size_t len = 0;
+  const uint8_t* data = chr.getValue(&len);
+  if (!data || !len || !bleEnabled || !session.owns(conn.getHandle()) || otaDisconnected) return;
+  if (!session.authorized(conn.getHandle())) {
+    if (data[0] != OTA_RX_PART_CHUNK) otaReply(String((char)OTA_TX_RESULT) + "ERR: AUTH_REQUIRED");
+    return;
   }
-};
+  // Core owns the input buffer until the next write. Never retain its pointer.
+  OtaFrame frame;
+  if (len > sizeof(frame.data)) {
+    otaOverflow = true;
+    return;
+  }
+  frame.len = len;
+  memcpy(frame.data, data, len);
+  if (xQueueSend(otaFrames, &frame, 0) != pdTRUE) otaOverflow = true;
+}
 
 static void otaRequestPart() {
   otaProgress.nextPart();
   uint8_t rq[] = { OTA_TX_REQ_PART, uint8_t(otaExpectedPart >> 8), uint8_t(otaExpectedPart) };
-  pOtaTx->setValue(rq, sizeof(rq));
-  pOtaTx->notify();
+  if (!otaReply(rq, sizeof(rq))) otaAbort("request failed");
 }
 
 // Runs exclusively in loop(). A missing/out-of-order chunk triggers the same
@@ -1080,6 +928,10 @@ static void otaProcessFrame(const OtaFrame& frame) {
   const uint8_t* d = frame.data;
   const int len = frame.len;
   if (otaMode == OTA_NORMAL_MODE) {
+    if (otaPendingVerify) {
+      otaAbort("boot check");
+      return;
+    }
     if (mainActive || relaysEnabled || currentZone || zoneChangeInProgress ||
         manualMode || currentState != STATE_NORMAL || diagStreaming) {
       otaAbort("outputs busy");
@@ -1196,20 +1048,10 @@ void handleLongPressStop() {
 void handleDoubleClick() {
   if (otaIsRunning()) return;
 
-  bleEnabled = false;
   DBG("Button: double");
-
   if (!manualMode) {
     manualMode = true;
-    DBG("Manual mode ON");
-
-    if (bleConnected) {
-      pServer->disconnect(pServer->getConnId());  // [FIX-ESP-58] nem hardkódolt 0
-      delay(100);
-    }
-
-    BLEDevice::stopAdvertising();
-    bleConnected = false;
+    suspendBle();
 
     manualZoneIndex = 1;
     setFanZone(manualZoneIndex, SRC_BUTTON);
@@ -1234,8 +1076,7 @@ void handleMultiClick() {
     manualZoneIndex = 0;
     setFanZone(0, SRC_BUTTON);
 
-    BLEDevice::startAdvertising();
-    DBG("Manual mode OFF, BLE advertising restarted");
+    lastAdvertiseCheck = millis() - BLE_RESTART_DELAY;
     return;
   }
 
@@ -1252,37 +1093,60 @@ void handleMultiClick() {
   }
 }
 
-// ===================== OTA SERVICE INIT =====================
-void otaInitService(BLEServer* server) {
-  if (!otaCrcOk) {  // CRC-FAIL → nem regisztráljuk az OTA szolgáltatást
-    DBG("OTA service NOT started: CRC32 self-test failed");
-    return;
+// ===================== BLE SERVER (Arduino-ESP32 4.x) =====================
+static bool startFanServer() {
+  if (!BLE.begin("FanController") || !BLE.setMTU(247)) return false;
+  server = BLE.createServer();
+  if (!server) return false;
+  server.advertiseOnDisconnect(false);
+  server.onConnect(onFanConnect);
+  server.onDisconnect(onFanDisconnect);
+
+  BLEService fanService = server.createService(SERVICE_UUID);
+  if (!fanService) return false;
+  fanChar = fanService.createCharacteristic(
+    CHARACTERISTIC_UUID, BLEProperty::Read | BLEProperty::Write | BLEProperty::Notify,
+    BLEPermission::ReadWriteOpen);
+  if (!fanChar) return false;
+  fanChar.onWrite(onFanWrite);
+
+  if (otaCrcOk) {
+    otaFrames = xQueueCreate(32, sizeof(OtaFrame));
+    if (!otaFrames) return false;
+    BLEService otaService = server.createService(OTA_SERVICE_UUID);
+    if (!otaService) return false;
+    otaTx = otaService.createCharacteristic(OTA_CHARACTERISTIC_UUID_TX,
+                                           BLEProperty::Notify, BLEPermission::None);
+    BLECharacteristic rx = otaService.createCharacteristic(
+      OTA_CHARACTERISTIC_UUID_RX, BLEProperty::Write | BLEProperty::WriteNR, BLEPermission::WriteOpen);
+    if (!otaTx || !rx) return false;
+    rx.onWrite(onOtaWrite);
   }
 
-  otaFrames = xQueueCreate(32, sizeof(OtaFrame));
-  if (!otaFrames) {
-    diagLog("[ota] RX queue allocation failed");
-    return;
-  }
-  BLEService* pOtaService = server->createService(OTA_SERVICE_UUID);
+  // Register all services together. The stack adds the CCCDs for Notify.
+  if (!server.start()) return false;
+  advertising = BLE.getAdvertising();
+  if (!advertising) return false;
+  // Legacy ADV: flags 3 + FFE0 4 + OTA 18 + interval 6 = 31 bytes.
+  // FFE0 is the short form of the existing Bluetooth-base service UUID.
+  advertising.addServiceUUID(BLEUUID(uint16_t(0xffe0)));
+  if (otaTx) advertising.addServiceUUID(OTA_SERVICE_UUID);
+  advertising.setScanResponse(true);  // FanController name in scan response
+  advertising.setMinPreferred(0x06);
+  advertising.setMaxPreferred(0x12);
+  return bool(advertising.start());
+}
 
-  pOtaTx = pOtaService->createCharacteristic(
-    OTA_CHARACTERISTIC_UUID_TX,
-    BLECharacteristic::PROPERTY_NOTIFY);
-  pOtaRx = pOtaService->createCharacteristic(
-    OTA_CHARACTERISTIC_UUID_RX,
-    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
-
-  pOtaRx->setCallbacks(new OtaCallbacks());
-#if !defined(CONFIG_NIMBLE_ENABLED)
-  pOtaTx->addDescriptor(new BLE2902());  // [FIX-ESP-61] lásd a fan-karakterisztikánál
-#endif
-  pOtaTx->setNotifyProperty(true);
-
-  pOtaService->start();
-
-  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
-  pAdvertising->addServiceUUID(OTA_SERVICE_UUID);
+static void suspendBle() {
+  bleEnabled = false;
+  session.revoke();
+  if (advertising) advertising.stop();
+  const uint16_t peer = session.peer();
+  if (server && peer != FanSession::none) server.disconnect(peer);
+  portENTER_CRITICAL(&bleCmdMux);
+  bleCmd.hasCommand = false;
+  bleCmd.hasMainCommand = false;
+  portEXIT_CRITICAL(&bleCmdMux);
 }
 
 static const char* resetReasonStr(esp_reset_reason_t r) {
@@ -1461,13 +1325,16 @@ void printBootDiag() {
 }
 
 void handleDiagRequest() {
-  if (!pCharacteristic) return;
+  if (!fanChar || !bleEnabled || !session.ready()) {
+    if (diagFile) diagFile.close();
+    diagStreaming = false;
+    return;
+  }
 
   // [FIX-ESP-52] Streamelés közben NEM csonkoljuk a naplót: a diagFile ilyenkor nyitott
   // FILE_READ handle-t tart rá (a diagLog append-ágát ugyanez védi, [FIX-ESP-42]).
   // A kérés függőben marad, és a stream lezárása után a következő híváskor lefut.
-  if (diagClearRequested && !diagStreaming) {
-    diagClearRequested = false;
+  if (!diagStreaming && diagClearRequested.exchange(false)) {
     // A [ver] sort megőrizzük: csak a hibabejegyzéseket töröljük
     String ver = diagReadVersionLine();
     if (ver.length()) {
@@ -1480,18 +1347,15 @@ void handleDiagRequest() {
     } else if (FLASH.exists(DIAG_LOG_PATH)) {
       FLASH.remove(DIAG_LOG_PATH);
     }
-    pCharacteristic->setValue("DIAG_CLEARED");
-    pCharacteristic->notify();
+    fanReply("DIAG_CLEARED");
     DBG("Diag log cleared");
     return;
   }
 
-  if (diagRequested && !diagStreaming) {
-    diagRequested = false;
+  if (!diagStreaming && diagRequested.exchange(false)) {
     diagFile = FLASH.open(DIAG_LOG_PATH, FILE_READ);
     static const uint8_t DIAG_BEGIN[] = { 0x02, 'D', 'I', 'A', 'G', '_', 'B', 'E', 'G', 'I', 'N' };
-    pCharacteristic->setValue((uint8_t*)DIAG_BEGIN, sizeof(DIAG_BEGIN));
-    pCharacteristic->notify();
+    fanReply(DIAG_BEGIN, sizeof(DIAG_BEGIN));
     diagStreaming = true;
     diagLastChunk = millis();
     return;
@@ -1506,14 +1370,12 @@ void handleDiagRequest() {
       uint8_t buf[DIAG_CHUNK_SIZE];
       int n = diagFile.read(buf, DIAG_CHUNK_SIZE);
       if (n > 0) {
-        pCharacteristic->setValue(buf, n);
-        pCharacteristic->notify();
+        fanReply(buf, n);
       }
     } else {
       if (diagFile) diagFile.close();
       static const uint8_t DIAG_END[] = { 0x04, 'D', 'I', 'A', 'G', '_', 'E', 'N', 'D' };
-      pCharacteristic->setValue((uint8_t*)DIAG_END, sizeof(DIAG_END));
-      pCharacteristic->notify();
+      fanReply(DIAG_END, sizeof(DIAG_END));
       diagStreaming = false;
       DBG("Diag log sent");
     }
@@ -1521,6 +1383,23 @@ void handleDiagRequest() {
 }
 
 // ===================== SETUP =====================
+static void sleepUntilButton() {
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  if (esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(
+        pinBit(BUTTON_PIN), ESP_GPIO_WAKEUP_GPIO_LOW) != ESP_OK) {
+    DBG("Button wake configuration failed, relays OFF");
+    // If GPIO wake cannot be armed, allow manual recovery with the outputs off.
+    while (digitalRead(BUTTON_PIN) != LOW) {
+      esp_task_wdt_reset();
+      delay(50);
+    }
+    ESP.restart();
+    return;
+  }
+  relayPadsHoldEnable();
+  esp_deep_sleep_start();
+}
+
 void setup() {
   // [FIX-ESP-39] Relék azonnali tiltása a setup() legelső lépéseként (Serial előtt) → legrövidebb boot-ablak: tápengedély LOW + minden relé OFF
   pinMode(RELAY_EN, OUTPUT);
@@ -1578,7 +1457,7 @@ void setup() {
 
   ota_boot_flow();
 
-  static_assert(sizeof(BLE_AUTH_PIN) > 1, "BLE_AUTH_PIN is empty!");
+  static_assert(sizeof(BLE_AUTH_PIN) > 1 && sizeof(BLE_AUTH_PIN) + 5 <= 40, "Invalid BLE_AUTH_PIN length");
 
   DBG("Boot");
 
@@ -1594,6 +1473,7 @@ void setup() {
       diagLog("[fs] mount failed -> formatted");
     } else {
       DBG("FS mount + format FAILED");
+      if (otaPendingVerify) esp_ota_mark_app_invalid_rollback_and_reboot();
     }
   }
 
@@ -1622,7 +1502,6 @@ void setup() {
   // körülményektől függ, nem a kódtól.) Helyette a pontosan erre való
   // `esp_task_wdt_reconfigure()`: a FUTÓ TWDT-t írja át (timeout + panic + idle-maszk),
   // deinit nélkül; `init()` csak tartalék, ha a TWDT nem futna. Mindkettő ellenőrizve.
-  // (Az `esp_task_wdt_reconfigure()` az IDF 5.3 óta létezik, tehát a core 3.1.x-szel is jó.)
   //
   // [FIX-ESP-64] `idle_core_mask = 0`: NEM figyeltetjük a 0. mag idle taskját (ez egyben
   // az Arduino gyári beállítása is). Az idle bejegyzés nem azt kérdezi, hogy "él-e a
@@ -1653,11 +1532,11 @@ void setup() {
 
   esp_reset_reason_t resetReason = esp_reset_reason();
   lastBootResetReason = resetReason;  // [FIX-ESP-19] globális mentés
-  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+  const bool buttonWake = (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_GPIO)) != 0;
 
   DBG("");
   DBG("====================================");
-  DBG("Xiao ESP32C3 Fan + Roller + OTA");
+  DBG("XIAO ESP32 Fan + Roller + OTA");
   DBG_P("FW: v");
   DBG_P(FIRMWARE_VERSION);
   DBG_P(" (");
@@ -1691,8 +1570,6 @@ void setup() {
     }
   }
 
-  // Validált bootnál rögzítjük a stabil verziót; PENDING_VERIFY-t a health-check intézi
-  if (!otaPendingVerify) logStableVersion();
 
   if (resetReason != ESP_RST_POWERON && resetReason != ESP_RST_DEEPSLEEP && resetReason != ESP_RST_SW) {
     char entry[80];
@@ -1702,8 +1579,8 @@ void setup() {
     diagLog(entry);
   }
 
-  if (resetReason == ESP_RST_DEEPSLEEP) {
-    if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO) {
+  if (!otaPendingVerify && resetReason == ESP_RST_DEEPSLEEP) {
+    if (buttonWake) {
       DBG("Wake: button");
     } else {
       DBG("Deep sleep wake (no button) → back to sleep");
@@ -1711,12 +1588,9 @@ void setup() {
       Serial.flush();
 #endif
       delay(100);
-      pinMode(BUTTON_PIN, INPUT_PULLUP);
-      esp_deep_sleep_enable_gpio_wakeup(BIT(BUTTON_PIN), ESP_GPIO_WAKEUP_GPIO_LOW);
-      relayPadsHoldEnable();  // [FIX-ESP-55] relé-lábak rögzítése (ne lebegjenek alvás alatt)
-      esp_deep_sleep_start();
+      sleepUntilButton();
     }
-  } else if (resetReason == ESP_RST_POWERON) {
+  } else if (!otaPendingVerify && resetReason == ESP_RST_POWERON) {
     DBG("Power-on → sleep (wait for button)");
     // [FIX-ESP-56] Áramtalanítás utáni indulás = mindent OFF-ról kezdünk (gombra várunk).
     // A perzisztens "görgő/fokozat aktív volt" jelzés törlése, különben egy alvás közbeni
@@ -1730,17 +1604,14 @@ void setup() {
     Serial.flush();
 #endif
     delay(100);
-    pinMode(BUTTON_PIN, INPUT_PULLUP);
-    esp_deep_sleep_enable_gpio_wakeup(BIT(BUTTON_PIN), ESP_GPIO_WAKEUP_GPIO_LOW);
-    relayPadsHoldEnable();  // [FIX-ESP-55] relé-lábak rögzítése (ne lebegjenek alvás alatt)
-    esp_deep_sleep_start();
+    sleepUntilButton();
   } else {
     DBG("Fault/SW reset → resuming normal operation");
   }
 
 #if RELAY_TEST_AT_BOOT
   // Relé-önteszt csak SW-resetnél és gombébresztésnél (hiba-resetnél nem); a loopban fut, BLE kapcsolat előtt
-  relayTestPending = (resetReason == ESP_RST_SW) || (resetReason == ESP_RST_DEEPSLEEP && wakeup_reason == ESP_SLEEP_WAKEUP_GPIO);
+  relayTestPending = (resetReason == ESP_RST_SW) || (resetReason == ESP_RST_DEEPSLEEP && buttonWake);
 #endif
 
   DBG("Button init");
@@ -1809,39 +1680,18 @@ void setup() {
     }
   }
 
-  DBG("BLE init");
-  BLEDevice::init("FanController");
-  pServer = BLEDevice::createServer();
-  pServer->setCallbacks(new MyServerCallbacks());
-
-  BLEService* pService = pServer->createService(SERVICE_UUID);
-  pCharacteristic = pService->createCharacteristic(
-    CHARACTERISTIC_UUID,
-    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
-
-  pCharacteristic->setCallbacks(new MyCallbacks());
-  // [FIX-ESP-61] A CCCD (0x2902) leírót csak a Bluedroid stack várja kézzel. Az
-  // arduino-esp32 3.3.x alapértelmezett stackje a NimBLE, ami a NOTIFY property mellé
-  // AUTOMATIKUSAN létrehozza — ott a BLE2902 osztály `[[deprecated]]`, a hozzáadás
-  // pedig no-op (a könyvtár felismeri a 0x2902-t és nem teszi a leíró-térképbe).
-  // A feltétel szándékosan a NimBLE HIÁNYÁT nézi (nem a Bluedroid meglétét): így ha egy
-  // core-verzióban a Bluedroid-makró neve változna, a leíró akkor is bekerül — a hiánya
-  // Bluedroid alatt működésképtelen notify-t adna. 3.1.x és 3.3.x alatt is helyes.
-#if !defined(CONFIG_NIMBLE_ENABLED)
-  pCharacteristic->addDescriptor(new BLE2902());
-#endif
-  pService->start();
-
-  otaInitService(pServer);
-
-  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
-  pAdvertising->addServiceUUID(SERVICE_UUID);
-  pAdvertising->setScanResponse(true);
-  pAdvertising->setMinPreferred(0x06);
-  pAdvertising->setMaxPreferred(0x12);
-  BLEDevice::startAdvertising();
-
-  DBG("BLE ready");
+  bleReady = startFanServer();
+  if (!bleReady) {
+    disableRelays();
+    zeroStateForFailsafe();
+    bleEnabled = false;
+    currentState = STATE_FAILSAFE;
+    diagLog("[boot] BLE init failed");
+    if (otaPendingVerify) esp_ota_mark_app_invalid_rollback_and_reboot();
+  } else {
+    bleReadyAt = millis();
+    if (!otaPendingVerify) logStableVersion();
+  }
 
   lastActivityTime = millis();
   lastHeartbeat = millis();
@@ -1860,16 +1710,16 @@ void loop() {
 #if RELAY_TEST_AT_BOOT
   // [FIX-ESP-59] A bootteszt MAIN-t OFF-ra kényszerít és végigkapcsolja a fan-reléket:
   // ezt CSAK közvetlenül boot után, üzem előtt szabad megtenni. Eddig csak a
-  // `!bleConnected` kapuzta, a `relayTestPending` viszont a végtelenségig függőben
+  // `!session.connected()` kapuzta, a `relayTestPending` viszont a végtelenségig függőben
   // maradt: ha a telefon a boot utáni pillanatban visszacsatlakozott, a teszt ÓRÁKKAL
   // később, az első BLE-bontáskor sült el — járó görgő mellett lekapcsolta a MAIN-t,
   // miközben a `mainActive` igaz maradt. Ez azonnal téves "STUCK"-ot ad
   // (NC-bekötésnél az AC hiánya = "behúzva"), tehát indokolatlan failsafe + leállás.
   // Most: időablak + üzemi állapot esetén elévül.
-  if (relayTestPending) {
+  if (relayTestPending && !sleepAfterVerification && bleReady && currentState == STATE_NORMAL) {
     if (relaySenseBypass || mainActive || relaysEnabled || now2 >= RELAY_TEST_WINDOW_MS) {
       relayTestPending = false;  // elévült/nem futtatható — csendben elhagyjuk
-    } else if (!bleConnected && !otaIsRunning()) {
+    } else if (!session.connected() && !otaIsRunning()) {
       relayTestPending = false;
       relayBootTest();
     }
@@ -1883,22 +1733,31 @@ void loop() {
     errRestoreCleared = true;
   }
 
-  // OTA health-check: csak OTA_VERIFY_HEALTHY_MS stabil futás után validál; ha előbb újraindul, a bootloader visszagörget
-  if (otaPendingVerify && now2 >= OTA_VERIFY_HEALTHY_MS) {
+  // OTA health-check: csak 30 s stabil futás után validál; ha előbb újraindul, a bootloader visszagörget
+  if (otaPendingVerify && otaTrialPassed(now2, bleReadyAt, bleReady, currentState == STATE_NORMAL)) {
     esp_err_t r = esp_ota_mark_app_valid_cancel_rollback();
-    otaPendingVerify = false;
     if (r == ESP_OK) {
+      otaPendingVerify = false;
       DBG("OTA health-check OK → firmware VALID (rollback lemondva)");
       logStableVersion();  // OTA után stabil → rögzítjük a verziót
     } else {
+      if (sleepAfterVerification) sleepUntilButton();  // unconfirmed image, allow rollback
+      bleReadyAt = now2;  // rate-limit retries
       DBG_P("OTA mark valid FAILED: ");
       DBG_VLN(esp_err_to_name(r));
     }
   }
 
+  if (sleepAfterVerification) {
+    if (!otaPendingVerify) sleepUntilButton();
+    delay(10);
+    return;
+  }
+
   if (now2 - lastCheck >= checkInterval) {
     lastCheck = now2;
     stateMachineStep();
+    if (sleepAfterVerification) return;
   }
 
 #if FAN_SENSE_ENABLE
@@ -1938,7 +1797,7 @@ void normalMode() {
 
   // Aktivitás: MAIN be ÉS megy a ventilátor — automatikus (BLE) módban BLE-kapcsolat is kell, manuál módban nem. A roller önmagában nem aktivitás.
   bool hasActivity =
-    mainActive && ((bleConnected && currentZone != 0) || (manualMode && manualZoneIndex != 0));
+    mainActive && ((session.ready() && currentZone != 0) || (manualMode && manualZoneIndex != 0));
 
   bool prevActive = wasActive;
   wasActive = hasActivity;
@@ -1958,7 +1817,7 @@ void normalMode() {
   }
 
   if (inactivityTimer.elapsed(nowNormalMode)) {
-    if (!bleConnected && !manualMode) {
+    if (!session.ready() && !manualMode) {
       DBG("Idle → sleep");
       enterDeepSleep("idle-timeout");
     }
@@ -1999,34 +1858,17 @@ void normalMode() {
     lowHeapLogged = false;
   }
 
-  static Timer bleRestartTimer{ 0, BLE_RESTART_DELAY };
-  static bool bleRestartMsgShownLocal = false;
-
-  if (bleNeedsRestart && bleEnabled) {
-    if (!bleRestartMsgShownLocal) {
-      DBG("BLE restart start");
-      bleRestartMsgShownLocal = true;
+  // Also recover a stopped advertisement after a failed connection attempt.
+  if (bleReady && bleEnabled && !session.connected() && !otaDisconnected &&
+      uint32_t(nowNormalMode - lastAdvertiseCheck) >= BLE_RESTART_DELAY) {
+    lastAdvertiseCheck = nowNormalMode;
+    if (!advertising.isAdvertising() && !advertising.start()) {
+      DBG("BLE advertising retry failed");
     }
-
-    if (bleRestartTime == 0) {
-      bleRestartTime = nowNormalMode;
-      bleRestartTimer.last = nowNormalMode;
-    }
-
-    if (bleRestartTimer.elapsed(nowNormalMode)) {
-      DBG("BLE restart done");
-      pServer->getAdvertising()->start();
-      bleNeedsRestart = false;
-      bleRestartTime = 0;
-      bleRestartMsgShownLocal = false;
-    }
-
-  } else {
-    bleRestartMsgShownLocal = false;
   }
 
   static OfflineTimer offline;
-  if (offline.expired(nowNormalMode, !bleConnected && currentZone != 0 && !manualMode,
+  if (offline.expired(nowNormalMode, !session.ready() && currentZone != 0 && !manualMode,
                       BLE_ZONE_TIMEOUT_MS)) {
     DBG("Zone timeout → all OFF");
     deactivateMain();  // also cancels a pending relay transition
@@ -2034,6 +1876,7 @@ void normalMode() {
   }
 
   button.tick();
+  if (sleepAfterVerification) return;
   handleLEDs(nowNormalMode);
   handleZoneChange();
   handleBleCommand();
@@ -2158,20 +2001,20 @@ void handleBleCommand() {
   }
   portEXIT_CRITICAL(&bleCmdMux);
 
-  if (zone != -1) {
+  if (zone == 0 || (zone > 0 && session.ready())) {
     setFanZone(zone, SRC_BLE);
   }
 
   if (mainCmd != -1) {
     if (mainCmd == 1) {
+      if (!session.ready()) return;
       if (!relaysEnabled) enableRelays();
       activateMain();
     } else {
       deactivateMain();
       if (currentZone == 0) disableRelays();
-      if (bleConnected && pCharacteristic) {
-        pCharacteristic->setValue("ROLLER_OFF");
-        pCharacteristic->notify();
+      if (session.connected() && fanChar) {
+        fanReply("ROLLER_OFF");
       }
     }
   }
@@ -2635,11 +2478,11 @@ void handleLEDs(unsigned long currentMillis) {
   if (otaIsRunning()) return;  // OTA alatt az otaLoop() villogtatja a LED-eket
 
   // PIROS = BLE-állapot
-  if (bleConnected) {
+  if (session.connected()) {
     digitalWrite(LED_RED, HIGH);  // kapcsolat él → folyamatos
   } else if (manualMode) {
     digitalWrite(LED_RED, LOW);  // kézi mód → BLE szándékosan ki
-  } else if (bleEnabled) {       // (ide már csak !bleConnected mellett jutunk)
+  } else if (bleEnabled) {       // (ide már csak !session.connected() mellett jutunk)
     ledBlink(LED_RED, currentMillis, lastRedToggle, redLedState);  // hirdet, kapcsolatra vár
   } else {
     ledHeartbeat(LED_RED, currentMillis, lastHeartbeat_red, heartbeatPulse_red);
@@ -2661,26 +2504,6 @@ void enterDeepSleep(const char* reason) {
   DBG_VLN(reason);
   DBG("====================================");
 
-  // OTA health-check: a kontrollált deep sleep elérése = működő firmware → validálunk (PENDING_VERIFY-ben ébredés különben rollbackot váltana)
-  if (otaPendingVerify) {
-    esp_ota_mark_app_valid_cancel_rollback();
-    otaPendingVerify = false;
-    DBG("OTA health-check OK (pre-sleep) → firmware VALID (rollback lemondva)");
-    logStableVersion();  // OTA után stabil → rögzítjük a verziót
-  }
-
-  if (bleEnabled) {
-    DBG("BLE stop");
-    if (bleConnected) {
-      pServer->disconnect(pServer->getConnId());  // [FIX-ESP-58] nem hardkódolt 0
-      delay(500);  // [FIX-ESP-23] BLE stack teljes kimaradása
-    }
-    BLEDevice::stopAdvertising();
-    delay(300);  // [FIX-ESP-23] advertising shutdown
-    bleConnected = false;
-    bleEnabled = false;
-  }
-
   DBG("Relays OFF before sleep");
   // [FIX-ESP-56] A deep sleep KONTROLLÁLT kikapcsolás: a görgőt/fokozatot nem csak
   // fizikailag kell lekapcsolni, hanem a "volt-e aktív" jelzést is törölni kell
@@ -2690,6 +2513,7 @@ void enterDeepSleep(const char* reason) {
   deactivateMain();         // RELAY_MAIN + fan-relék OFF, savedMain/savedZone = 0 (RTC)
   persistRelayStateOff();   // NVS: main=0, zone=0
   disableRelays();          // tápengedély LOW
+  suspendBle();
   delay(200);  // [FIX-ESP-23] GPIO settle time relé OFF után
 
   DBG("LEDs OFF");
@@ -2699,24 +2523,25 @@ void enterDeepSleep(const char* reason) {
 
   DBG("Deep sleep on BTN");
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);  // korábbi wakeup sourceok törlése
-  pinMode(BUTTON_PIN, INPUT_PULLUP);                      // [FIX-ESP-55] definiált szint az ébresztő lábon (a pad-hold ezt is rögzíti)
-  esp_deep_sleep_enable_gpio_wakeup(BIT(BUTTON_PIN), ESP_GPIO_WAKEUP_GPIO_LOW);
-
-  // [FIX-ESP-55] Relé-lábak rögzítése: alvás alatt is HAJTOTT marad a
-  // RELAY_EN=LOW + minden relé HIGH (OFF) szint, nem lebeg.
-  relayPadsHoldEnable();
-
   delay(500);  // [FIX-ESP-23] ESP stabilizáció a deep sleep előtt
 #if SERIAL_ENABLED
   Serial.flush();
 #endif
-  esp_deep_sleep_start();
+  if (otaPendingVerify && bleReady && currentState == STATE_NORMAL) {
+    // Outputs and radio are already off. Never shorten the OTA trial on a button press.
+    sleepAfterVerification = true;
+    return;
+  }
+  sleepUntilButton();
 }
 
 // ===================== OTA LOOP =====================
 void otaLoop() {
-  if (!pOtaTx || !pOtaRx || !otaFrames) return;
   if (otaDisconnected.exchange(false)) {
+    lastAdvertiseCheck = millis();
+    if (diagFile) diagFile.close();
+    diagStreaming = false;
+    otaOverflow = false;
     otaSendSize = true;
     if (otaPendingReboot) {
       otaRebootAt = millis();
@@ -2725,6 +2550,7 @@ void otaLoop() {
       otaResetState();
     }
   }
+  if (!otaTx || !otaFrames) return;
   if (!otaPendingReboot && otaOverflow.exchange(false)) {
     otaAbort("RX queue full");
     return;
@@ -2734,7 +2560,7 @@ void otaLoop() {
     return;
   }
   OtaFrame frame;
-  for (int n = 0; n < 32 && !otaWriteFile && !otaPendingReboot && otaDeviceConnected &&
+  for (int n = 0; n < 32 && !otaWriteFile && !otaPendingReboot && session.connected() &&
        !otaDisconnected && xQueueReceive(otaFrames, &frame, 0) == pdTRUE; ++n) {
     otaProcessFrame(frame);
   }
@@ -2759,24 +2585,19 @@ void otaLoop() {
   switch (otaMode) {
 
     case OTA_NORMAL_MODE:
-      if (otaDeviceConnected) {
-        if (otaSendSize) {
-          unsigned long x = FLASH.totalBytes();
-          unsigned long y = FLASH.usedBytes();
-          uint8_t fSize[] = {
-            OTA_TX_FS_INFO,
-            (uint8_t)(x >> 16),
-            (uint8_t)(x >> 8),
-            (uint8_t)x,
-            (uint8_t)(y >> 16),
-            (uint8_t)(y >> 8),
-            (uint8_t)y
-          };
-          pOtaTx->setValue(fSize, 7);
-          pOtaTx->notify();
-          delay(50);
-          otaSendSize = false;
-        }
+      if (otaSendSize && session.ready() && otaTx.isSubscribed(session.peer())) {
+        unsigned long x = FLASH.totalBytes();
+        unsigned long y = FLASH.usedBytes();
+        uint8_t fSize[] = {
+          OTA_TX_FS_INFO,
+          (uint8_t)(x >> 16),
+          (uint8_t)(x >> 8),
+          (uint8_t)x,
+          (uint8_t)(y >> 16),
+          (uint8_t)(y >> 8),
+          (uint8_t)y
+        };
+        otaSendSize = !otaReply(fSize, sizeof(fSize));
       }
       break;
 
@@ -2806,8 +2627,10 @@ void otaLoop() {
         if (otaDisconnected) return;
         if (++otaExpectedPart == otaParts) {
           uint8_t com[] = { OTA_TX_COMPLETE, uint8_t(otaParts >> 8), uint8_t(otaParts) };
-          pOtaTx->setValue(com, sizeof(com));
-          pOtaTx->notify();
+          if (!otaReply(com, sizeof(com))) {
+            otaAbort("notify failed");
+            break;
+          }
           free(otaBuf);
           otaBuf = nullptr;
           otaMode = OTA_INSTALL_MODE;
