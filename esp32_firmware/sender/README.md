@@ -21,6 +21,43 @@ A `send_part()` a `0xFC` part-vége csomagba mostantól **4 byte CRC32-t** is te
 A CRC `zlib.crc32` — pontosan egyezik a firmware `crc32_zlib()`-jével
 (önteszt: `crc32("123456789") == 0xCBF43926`).
 
+## BLE-keresés és diagnosztika
+
+Ébreszd fel a vezérlőt, és zárd be a vele kapcsolatban lévő programot.
+A keresés 10 másodpercig tart. A listában a cím, a jelerősség (RSSI, dBm)
+és az eszköznév látható. A `<< CÉLESZKÖZ` jelölés a megadott címet azonosítja.
+Az azonos név vagy erősebb jel önmagában nem választ ki eszközt.
+
+| `run.bat` beállítása | Parancs a `sender` könyvtárban | Működés |
+|---|---|---|
+| `set "MODE=scan"` | `run.bat --scan` | Csak listázás. Nincs csatlakozás, PIN vagy feltöltés. |
+| `set "MODE=debug"` | `run.bat --debug` | Keresés, majd **feltöltés** a beállított címre. |
+| `set "MODE=ota"` | `run.bat` az alapbeállításokkal | Normál feltöltés, külön lista nélkül. |
+
+**Csak a frissített `run.bat` fogad kapcsolókat.** A korábbi változat figyelmen
+kívül hagyhatja a `--scan` argumentumot és elindíthatja a feltöltést. Régi
+indító mellett a `discover.py` fájlt használd. A frissített indítóban a
+parancssori kapcsoló az adott futásra felülírja a `MODE` értékét.
+
+Közvetlenül Pythonból is kereshetsz, a helyi környezet aktiválása után.
+
+```console
+python ota.py --scan
+python ota.py --scan AA:BB:CC:DD:EE:FF
+python discover.py
+```
+
+Cím nélkül minden találatot jelölés nélkül listáz. A `--scan` módhoz nem kell
+firmware. Sikeres keresésnél üres lista esetén is 0 a kilépési kód, adapterhiba
+esetén 1. A `--scan` és `--debug` együtt érvénytelen.
+
+A `python ota.py --debug AA:BB:CC:DD:EE:FF firmware.bin` valódi frissítést indít.
+Az `ota.py` eleji `DEBUG = True` ugyanezt kapcsolja be a feltöltésekhez.
+Az alapérték `False`. A `--scan` mindkét beállítással csak keres.
+Diagnosztikai módban a küldő kiírja a fájlméretet, a részek számát, a kapcsolat
+lépéseit és az újraküldéseket. Ha a cél kimaradt a listából, a szokásos
+20 másodperces cím szerinti keresést is megpróbálja.
+
 ## Átvitel és kilépési kódok
 
 Kapcsold ki a görgőt és a ventilátort, zárd be a vezérlőt, majd futtasd a
@@ -39,7 +76,7 @@ sikerjelzés utáni bontásra 20 másodpercet vár.
 1. A `sender` mappában futtasd a `setup_ota.bat` fájlt. Python 3.10 vagy újabb szükséges. A telepítő a firmware mappájában létrehozza vagy újra használja a `.venv` környezetet. Ha a Bleak nem importálható, a telepítéshez internet kell. A telepítő nem indít feltöltést és nem írja át a `run.bat` fájlt.
 2. Várd meg az `OK - bleak` üzenetet. A csomag ellenőrzéséhez nem kell bekapcsolni a vezérlőt.
 3. Ellenőrizd a `run.bat` fájlban a címet és a jelenleg futó firmware PIN-jét. Az alapbeállítás a `sender` mappában lévő `firmware.bin` fájlt küldi. Csak a megfelelő laphoz készült `.ino.bin` alkalmazásképet másold oda ezen a néven.
-4. A feltöltést a `run.bat` indítja. A kiválasztott Python útvonalát kiírja, a kilépési kódot továbbadja.
+4. A `run.bat` alapértelmezésben feltöltést indít. Csak kereséshez állítsd be a `MODE=scan` értéket. A kiválasztott Python útvonalát kiírja, a kilépési kódot továbbadja.
 
 Az indító először a firmware saját `.venv` mappáját keresi, utána a főprojektét,
 végül a `py -3` vagy `python` parancsot használja. Ha a kiválasztott környezetből

@@ -5,14 +5,14 @@ Hasznalat: python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin" [
 [FIX-22] Firmware >= 7.19.0: az OTA elott AUTH:<pin> kell a ffe1 karakterisztikan.
 """
 
-from os import path
 import argparse
 import asyncio
 import math
+import re
 import struct
 import sys
-import re
 import zlib  # per-part CRC32 (zlib.crc32, egyezik a firmware crc32_zlib-jével)
+from os import path
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -21,7 +21,7 @@ except ModuleNotFoundError as exc:
         raise
     print(
         f'Hiányzik a bleak. Windows alatt futtasd a sender/setup_ota.bat fájlt, '
-        f'majd a run.bat fájlt. Közvetlen indításhoz a telepítőparancs\n'
+        f'majd indítsd újra a kívánt parancsot. Közvetlen indításhoz a telepítőparancs\n'
         f'  "{sys.executable}" -m pip install "bleak>=3.1.0"',
         file=sys.stderr,
     )
@@ -37,6 +37,7 @@ UART_RX_CHAR_UUID = "fb1e4002-54ae-4a28-9f74-dfccb248601d"
 UART_TX_CHAR_UUID = "fb1e4003-54ae-4a28-9f74-dfccb248601d"
 # [FIX-22] A ventilator-karakterisztika: itt megy az AUTH:<pin> (ugyanaz, mint diag_client.py)
 FAN_CHAR_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
+DEBUG = False  # True: 10 s keresés és diagnosztika a feltöltés előtt
 DEFAULT_PIN = "123456"
 AUTH_TIMEOUT = 5.0
 
@@ -46,6 +47,36 @@ MTU = 100
 PROGRESS_TIMEOUT = 30.0
 INSTALL_TIMEOUT = 90.0
 MAX_RETRIES = 5
+
+
+def normalized_address(address: str) -> str:
+    value = address.strip("{}").upper()
+    return value.replace("-", ":") if len(value) == 17 else value
+
+
+async def scan_devices(target=None):
+    """List nearby advertisements and return only the exact requested device."""
+    print("BLE-eszközök keresése (10 s)...", flush=True)
+    devices = await BleakScanner.discover(timeout=10.0, return_adv=True)
+    selected = None
+    if not devices:
+        print("Nem található BLE-eszköz.")
+    else:
+        print(f"{'Cím':<36}  {'RSSI':>9}  Eszköznév")
+    for device, adv in devices.values():
+        address = device.address
+        match = target and normalized_address(address) == normalized_address(target)
+        if match:
+            selected = device
+        name = adv.local_name or device.name or "(névtelen)"
+        # A nearby device can advertise arbitrary text, including terminal controls.
+        name = "".join(c if c.isprintable() else " " for c in name)
+        signal = f"{adv.rssi} dBm" if adv.rssi is not None else "?"
+        marker = "  << CÉLESZKÖZ" if match else ""
+        print(f"{address:<36}  {signal:>9}  {name}{marker}")
+    if target and selected is None:
+        print(f"A megadott cím nem szerepel a listán ({target}).")
+    return selected
 
 
 async def authenticate(client: BleakClient, pin: str) -> bool:
@@ -108,7 +139,7 @@ async def send_part(client, image, position):
     )
 
 
-async def transfer(client, image, events):
+async def transfer(client, image, events, *, debug=False):
     """One consumer serializes requests, retries and final status."""
     total = math.ceil(len(image) / PART)
     await write_frame(client, bytes([0xFD]), True)
@@ -144,6 +175,8 @@ async def transfer(client, image, events):
         retries = retries + 1 if position == last else 0
         if retries > MAX_RETRIES:
             raise RuntimeError("Túl sok OTA újraküldés")
+        if debug and retries:
+            print(f"\nÚjraküldés, {position + 1}. rész ({retries}/{MAX_RETRIES})")
         await send_part(client, image, position)
         last = position
         print(
@@ -153,12 +186,22 @@ async def transfer(client, image, events):
         )
 
 
-async def start_ota(ble_address: str, file_name: str, pin: str = DEFAULT_PIN) -> bool:
+async def start_ota(
+    ble_address: str, file_name: str, pin: str = DEFAULT_PIN, *, debug=False
+) -> bool:
     with open(file_name, "rb") as f:
         image = f.read()
     if not image.startswith(b"\xe9") or len(image) > 0x150000:
         raise ValueError("Érvénytelen vagy túl nagy alkalmazásfájl")
-    device = await BleakScanner.find_device_by_address(ble_address, timeout=20.0)
+    address = normalized_address(ble_address)
+    device = None
+    if debug:
+        print(f"Célcím {address} | {len(image)} bájt | {math.ceil(len(image) / PART)} rész")
+        device = await scan_devices(address)
+        if device is None:
+            print("Ismételt keresés a megadott cím alapján (20 s)...")
+    if device is None:
+        device = await BleakScanner.find_device_by_address(address, timeout=20.0)
     if not device:
         raise ConnectionError("Az eszköz nem található")
     events = asyncio.Queue()
@@ -172,6 +215,8 @@ async def start_ota(ble_address: str, file_name: str, pin: str = DEFAULT_PIN) ->
         if data[:1] != b"\xef":  # informational flash capacity, not progress
             events.put_nowait(bytes(data))
 
+    if debug:
+        print(f"Kapcsolódás a vezérlőhöz ({device.address})...")
     async with BleakClient(
         device, disconnected_callback=on_disconnect, timeout=20.0
     ) as client:
@@ -180,7 +225,9 @@ async def start_ota(ble_address: str, file_name: str, pin: str = DEFAULT_PIN) ->
         await asyncio.wait_for(
             client.start_notify(UART_TX_CHAR_UUID, notify), PROGRESS_TIMEOUT
         )
-        if not await transfer(client, image, events):
+        if debug:
+            print(f"OTA értesítések engedélyezve. Küldés {MTU} bájtos darabokban.")
+        if not await transfer(client, image, events, debug=debug):
             return False
         await asyncio.wait_for(disconnected.wait(), 20.0)
         return True
@@ -204,12 +251,28 @@ def main(argv=None):
             stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
-    print(header)
-    ap = argparse.ArgumentParser(description="BLE OTA küldő (FanController)")
-    ap.add_argument("address", help="BLE cím")
-    ap.add_argument("file", help="firmware .bin")
+    ap = argparse.ArgumentParser(description="BLE OTA küldő (FanController)", allow_abbrev=False)
+    ap.add_argument("address", nargs="?", help="BLE cím, kereséskor opcionális")
+    ap.add_argument("file", nargs="?", help="firmware .bin")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--scan", action="store_true", help="csak BLE-keresés, feltöltés nélkül")
+    mode.add_argument("--debug", action="store_true", help="keresés és diagnosztika, majd feltöltés")
     ap.add_argument("--pin", default=DEFAULT_PIN, help="BLE AUTH PIN")
     args = ap.parse_args(argv)
+    if args.scan:
+        if args.file is not None or (args.address is not None and not isValidAddress(args.address)):
+            ap.error("--scan után csak egy opcionális BLE-cím adható meg")
+        try:
+            asyncio.run(scan_devices(args.address))
+            return 0
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            print(f"BLE-keresési hiba ({type(exc).__name__}). Ellenőrizd a Bluetooth-adaptert.")
+            return 1
+    if not args.address or not args.file:
+        ap.error("A feltöltéshez cím és fájl szükséges. Kereséshez használd a --scan kapcsolót.")
+    print(header)
     if not isValidAddress(args.address):
         print("Invalid Address", args.address)
         return 2
@@ -217,7 +280,7 @@ def main(argv=None):
         print("File not found", args.file)
         return 2
     try:
-        if asyncio.run(start_ota(args.address, args.file, args.pin)):
+        if asyncio.run(start_ota(args.address, args.file, args.pin, debug=DEBUG or args.debug)):
             print("OTA kész, az eszköz bontott.")
             return 0
     except asyncio.TimeoutError:
