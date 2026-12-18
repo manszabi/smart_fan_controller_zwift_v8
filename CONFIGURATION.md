@@ -208,7 +208,7 @@ Az ESP32 BLE vezérlőhöz való csatlakozás beállításai. A program `LEVEL:N
 
 > **Megjegyzés:** ezt a szekciót korábban `ble` néven hívták. A régi `ble` kulcsot a program még elfogadja (deprecation figyelmeztetéssel), de érdemes átnevezni `ble_fan`-ra.
 
-> A mellékelt `FanController_OTA_debug.ino` (XIAO ESP32-C3/C6, 7.20.0) a vezérléshez és az OTA-hoz is PIN-t kér. Cseréld a nyilvános gyári értéket egyedire. Beállított PIN mellett kizárólag az `AUTH_OK` nyitja meg a vezérlést. `AUTH_LOCKED` esetén a program legalább 60 másodpercet vár, `AUTH_FAIL` után javítsd a PIN-t és indítsd újra a programot.
+> A mellékelt `FanController_OTA_debug.ino` (XIAO ESP32-C3/C6, 7.21.0) a vezérléshez és az OTA-hoz is PIN-t kér. Cseréld a nyilvános gyári értéket egyedire. Beállított PIN mellett kizárólag az `AUTH_OK` nyitja meg a vezérlést. `AUTH_LOCKED` esetén a program legalább 60 másodpercet vár, `AUTH_FAIL` után javítsd a PIN-t és indítsd újra a programot.
 
 
 | Mező | Típus | Tartomány | Alapértelmezett | Leírás |

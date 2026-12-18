@@ -1,7 +1,8 @@
-"""Radio-free tests for the shipped OTA sender and the shared timer."""
+"""Radio-free tests for the shipped OTA sender and shared firmware logic."""
 
 import asyncio
 import importlib.util
+import re
 import shutil
 import struct
 import subprocess
@@ -85,18 +86,28 @@ def test_error_result_and_retry_limit():
 
 
 @pytest.mark.skipif(not shutil.which("g++"), reason="g++ szükséges")
-def test_offline_timer(tmp_path):
-    binary = tmp_path / "timer"
+@pytest.mark.parametrize("name", ["timer", "protocol"])
+def test_firmware_logic(tmp_path, name):
+    binary = tmp_path / (name + (".exe" if sys.platform == "win32" else ""))
     subprocess.run(
         [
             "g++",
             "-std=c++17",
             "-Wall",
             "-Werror",
-            str(ROOT / "tests" / "timer.cpp"),
+            str(ROOT / "tests" / f"{name}.cpp"),
             "-o",
             str(binary),
         ],
         check=True,
     )
     subprocess.run([binary], check=True)
+
+
+def test_sender_uuids_match_firmware():
+    sketch = (ROOT / "FanController_OTA_debug.ino").read_text(encoding="utf-8")
+    uuids = dict(re.findall(r'^#define (\w*UUID\w*) "([0-9a-f-]+)"', sketch, re.M))
+    assert uuids["CHARACTERISTIC_UUID"] == ota.FAN_CHAR_UUID
+    assert uuids["OTA_SERVICE_UUID"] == ota.UART_SERVICE_UUID
+    assert uuids["OTA_CHARACTERISTIC_UUID_RX"] == ota.UART_RX_CHAR_UUID
+    assert uuids["OTA_CHARACTERISTIC_UUID_TX"] == ota.UART_TX_CHAR_UUID

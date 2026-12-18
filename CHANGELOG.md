@@ -14,12 +14,16 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ## [Unreleased]
 
+### Firmware 7.21.0
+
+- A XIAO ESP32-C3/C6 firmware az Arduino-ESP32 4.0.0 beépített BLE-könyvtárát használja. A PIN-es vezérlés és az OTA protokoll változatlan. Az új kód a BLE indulásától számítja a 30 másodperces OTA-próbát, és bontáskor eldobja a függő bekapcsolási parancsokat.
+
 ### Vezérlési és adatkezelési javítások
 
 - A BLE-kliens beállított PIN mellett megvárja az `AUTH_OK` választ. Leállításkor a főrelé kikapcsolását kéri először. A kritikus feldolgozó hibáját a HUD és a kilépési kód is jelzi.
 - Az ANT+ nyomatékoldal kezeli a számlálóátfordulást. Az átlagolás megvárja a beállított mintaszámot. A Zwift-kezelő eldobja a sérült választ, új világot keres 404 után és összehangolja a kiesési határt a lekérdezéssel.
 - A mentés folyamatok között zárolt, a konfiguráció privát fájlként készül. A PIN értéke kimarad a figyelmeztetésekből. A telepített alkalmazás és a segéd közös felhasználói mappát használ, mindkettő érti a `--settings` kapcsolót.
-- A 7.20.0 firmware és a Windows OTA-küldő rögzített közös verzióját, a két XIAO fordítást és az önálló wheel-telepítést a CI ellenőrzi.
+- A 7.21.0 firmware és a Windows OTA-küldő rögzített közös verzióját, a két XIAO fordítást és az önálló wheel-telepítést a CI ellenőrzi.
 
 ### Hozzáadva
 

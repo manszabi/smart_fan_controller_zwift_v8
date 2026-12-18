@@ -321,6 +321,6 @@ Terhelés nélkül, a megfelelő lapkán ellenőrizd a visszaállított fokozato
 ### Ellenőrzött műszaki források
 
 - [OpenANT 1.3.4](https://pypi.org/project/openant/1.3.4/) – a `devices/common.py` és a `devices/power_meter.py` eseménysorrendje és számlálói. A 0x12 oldal szögsebessége és nyomatéka a 16 bites különbségekből adódik. Egy másodpercen belüli 0x10 mintánál a pillanatnyi érték kap elsőbbséget.
-- [Bleak GATT](https://bleak.readthedocs.io/en/latest/api/client.html), [Arduino sketch](https://docs.arduino.cc/arduino-cli/sketch-specification/) és [ESP32 3.3.11 buildszabályok](https://github.com/espressif/arduino-esp32/blob/3.3.11/platform.txt).
+- [Bleak GATT](https://bleak.readthedocs.io/en/latest/api/client.html), [Arduino sketch](https://docs.arduino.cc/arduino-cli/sketch-specification/) és [ESP32 4.0.0 buildszabályok](https://github.com/espressif/arduino-esp32/blob/4.0.0/platform.txt).
 - [Protobuf kódolás](https://protobuf.dev/programming-guides/encoding/) és [a közösségi PlayerState séma](https://github.com/zoffline/zwift-offline/blob/master/protobuf/udp-node-msgs.proto).
 - [TaskGroup](https://docs.python.org/3/library/asyncio-task.html#task-groups), [flock](https://docs.python.org/3/library/fcntl.html#fcntl.flock), [Windows locking](https://docs.python.org/3/library/msvcrt.html#msvcrt.locking), [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) és [Windows SID-ek](https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-strings).
