@@ -23,17 +23,16 @@ classifiers = [
 
 dependencies = [
     "bleak>=3.1.0",
+    "requests>=2.34.0",
 ]
 
 [project.optional-dependencies]
 ant = ["openant>=1.3.4"]
-zwift = ["requests>=2.34.0"]
+zwift = []  # Régi telepítési parancsokhoz, a Zwift már az alapcsomag része.
 ui = ["PySide6>=6.12.0"]
 autolaunch = ["pywinauto>=0.6.9; sys_platform == 'win32'"]
 all = [
-    "bleak>=3.1.0",
     "openant>=1.3.4",
-    "requests>=2.34.0",
     "PySide6>=6.12.0",
     "pywinauto>=0.6.9; sys_platform == 'win32'",
 ]
@@ -69,7 +68,7 @@ include = ["smart_fan_controller*"]
 [tool.pytest.ini_options]
 # A tesztkészlet nem használ pytest-asyncio-t: az aszinkron forgatókönyveket
 # közvetlenül az asyncio.run() hajtja (lásd tests/test_pipeline.py).
-testpaths = ["tests"]
+testpaths = ["tests", "esp32_firmware/tests"]
 addopts = "-q"
 filterwarnings = [
     # A saját kódból jövő elavulás-figyelmeztetés hiba legyen, hogy időben

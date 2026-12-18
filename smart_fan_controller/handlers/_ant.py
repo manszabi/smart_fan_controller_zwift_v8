@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import threading
 import time
@@ -130,6 +131,8 @@ class ANTPlusInputHandler:
         self.power_lastdata: float = 0.0
         # Last real power event (0.0 = none since the node started)
         self._power_event_time: float = 0.0
+        self._crank: tuple[int, int, int] | None = None
+        self._last_standard: float | None = None
         self.hr_lastdata: float = 0.0
         self.power_connected: bool = False
         self.hr_connected: bool = False
@@ -218,6 +221,31 @@ class ANTPlusInputHandler:
         """
         self._lastdata = time.monotonic()
 
+    def _meter_data(self, page: int, name: str, data: Any) -> None:
+        # OpenANT calls on_device_data before on_update. For 0x12 the raw
+        # counter deltas below are authoritative (OpenANT 1.3.4 applies %
+        # to just the old crank period on non-wrapping samples).
+        if page == 0x10:
+            self._on_data(page, name, data)
+
+    def _crank_sample(self, data: Any) -> None:
+        if len(data) < 8:
+            return
+        current = (data[1], data[4] | data[5] << 8, data[6] | data[7] << 8)
+        previous = self._crank
+        if previous is not None and current[0] == previous[0]:
+            return
+        self._crank = current
+        if previous is None:
+            return
+        period = (current[1] - previous[1]) & 0xFFFF
+        torque = (current[2] - previous[2]) & 0xFFFF
+        if not period:
+            return
+        # One turn = 2*pi radians, period in 1/2048 s, torque in 1/32 Nm.
+        watts = int(128 * math.pi * torque / period)
+        self._on_data(0x12, "standard_torque", PowerData(average_power=watts))
+
     def _on_power_broadcast(self, data: Any) -> None:
         """Power meter heartbeat + 0 W substitution while coasting.
 
@@ -226,6 +254,8 @@ class ANTPlusInputHandler:
         stops pedaling, and the fan would keep its level.
         """
         self._on_any_broadcast(data)
+        if data and data[0] == 0x12:
+            self._crank_sample(data)
         if not self._power_event_time or not data or data[0] not in self._POWER_PAGES:
             return
         now = time.monotonic()
@@ -247,9 +277,19 @@ class ANTPlusInputHandler:
             return
         now = time.monotonic()
         if isinstance(data, PowerData):
+            if page == 0x10:
+                self._last_standard = now
+                watts = data.instantaneous_power
+            elif page == 0x12:
+                # A mixed meter may report the same effort on both pages.
+                if self._last_standard is not None and now - self._last_standard < 1.0:
+                    return
+                watts = data.average_power
+            else:
+                return
             self.power_lastdata = now
             self._power_event_time = now
-            self._put_power(data.instantaneous_power)
+            self._put_power(watts)
         elif isinstance(data, HeartRateData):
             self.hr_lastdata = now
             self._put_hr(data.heart_rate)
@@ -365,6 +405,8 @@ class ANTPlusInputHandler:
         if not _ANTPLUS_AVAILABLE:
             raise RuntimeError("openant könyvtár nem elérhető")
         self._power_event_time = 0.0
+        self._crank = None
+        self._last_standard = None
         node = Node()
         devices: list[Any] = []
         try:
@@ -374,7 +416,7 @@ class ANTPlusInputHandler:
                 pid = self._power_device_id
                 meter = PowerMeter(node, device_id=pid)
                 meter.on_found = self._make_on_found("ANT+ Power", "PowerMeter", meter)
-                meter.on_device_data = self._on_data
+                meter.on_device_data = self._meter_data
                 meter.on_update = self._on_power_broadcast
                 devices.append(meter)
 

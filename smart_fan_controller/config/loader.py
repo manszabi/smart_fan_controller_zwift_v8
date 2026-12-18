@@ -19,7 +19,8 @@ import copy
 import dataclasses
 import difflib
 import glob
-import itertools
+import math
+import secrets
 import json
 import logging
 import os
@@ -27,7 +28,8 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, TypeVar
 
 from .schemas import (
@@ -253,6 +255,18 @@ def load_settings(settings_file: str = "settings.json") -> dict[str, Any]:
     if isinstance(loaded.get("zwift_api"), dict):
         settings["zwift_api"] = ZwiftApiConfig.from_dict(loaded["zwift_api"])
 
+    ds = settings["datasource"]
+    interval = settings["zwift_api"].poll_interval
+    if (ds.power_source == DataSource.ZWIFTUDP or
+            (ds.hr_source == DataSource.ZWIFTUDP and settings["heart_rate_zones"].enabled)):
+        if ds.zwiftUDP_dropout_timeout <= interval:
+            # One missed poll plus 5 s jitter. Even 60 s remains within the 300 s limit.
+            ds.zwiftUDP_dropout_timeout = math.ceil(2 * interval + 5)
+            user_logger.warning(
+                "A zwiftUDP_dropout_timeout nem hosszabb a lekérdezésnél (%s s). "
+                "Alkalmazott kiesési határ %s s.", interval, ds.zwiftUDP_dropout_timeout,
+            )
+
     # --- Cross-validation: zone_mode + null source ---
     try:
         ds_cfg: DatasourceConfig = settings["datasource"]
@@ -339,7 +353,10 @@ def _ensure_default_settings_file(settings_path: str) -> None:
             try:
                 # Content only: a read-only template must not make a
                 # read-only settings.json
-                shutil.copyfile(default_path, settings_path)
+                with _settings_lock(settings_path):
+                    if os.path.exists(settings_path):
+                        return
+                    _copy_private(default_path, settings_path)
                 user_logger.info(
                     f"✓ '{default_path}' → '{settings_path}' másolva. "
                     f"Szerkeszd ezt a fájlt az igényeidnek megfelelően."
@@ -368,9 +385,9 @@ def _backup_incorrect_settings(settings_path: str) -> str | None:
     Returns:
         The backup path on success, ``None`` otherwise.
     """
-    backup_path = settings_path + ".incorrect"
+    backup_path = os.fspath(settings_path) + ".incorrect"
     try:
-        shutil.copyfile(settings_path, backup_path)
+        _copy_private(settings_path, backup_path)
         return backup_path
     except OSError as exc:
         user_logger.warning(
@@ -380,9 +397,62 @@ def _backup_incorrect_settings(settings_path: str) -> str | None:
         return None
 
 
-# Serial number of the temp files, so two writers inside one process
-# (Qt main thread, worker) cannot pick the same name either.
-_tmp_counter = itertools.count()
+@contextmanager
+def _settings_lock(path: str) -> Iterator[None]:
+    """Lock a stable companion file across read, merge, fsync and rename.
+
+    Keep the lock file: unlinking it while another writer waits can create two
+    separate locks. Closing the handle releases the OS lock even after a crash.
+    """
+    with open(os.fspath(path) + ".lock", "a+b") as lock:
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+        yield
+
+
+@contextmanager
+def _atomic_output(path: str, *, binary: bool = False) -> Iterator[Any]:
+    """Create privately, close before Windows rename and persist the directory entry."""
+    name = f"{path}.{os.getpid()}.{secrets.randbits(64)}.tmp"
+
+    def private_opener(filename: str, flags: int) -> int:
+        if os.name == "nt":
+            from ._windows_file import private_fd
+            return private_fd(filename)
+        return os.open(filename, flags, 0o600)
+
+    stream = open(name, "xb" if binary else "x", encoding=None if binary else "utf-8",
+                  opener=private_opener)
+    try:
+        with stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_with_retry(name, path)
+        _fsync_directory(os.path.dirname(os.path.abspath(path)))
+    finally:
+        try:
+            os.remove(name)
+        except FileNotFoundError:
+            pass
+
+
+def _copy_private(source: str, target: str) -> None:
+    with open(source, "rb") as src, _atomic_output(target, binary=True) as dst:
+        shutil.copyfileobj(src, dst)
 
 
 def _replace_with_retry(src: str, dst: str) -> None:
@@ -411,40 +481,8 @@ def _retry_locked(action: Callable[[], _T], attempts: int = 10) -> _T:
 
 
 def _write_json_atomic(path: str, data: dict[str, Any]) -> None:
-    """Write JSON atomically: temp file + os.replace (atomic on Windows too).
-
-    With a direct overwrite, dying mid-write (power loss, kill) would
-    leave a truncated settings.json behind – all user settings lost.
-    This way either the old or the new full content survives.
-
-    The temp file name carries the process id and a serial number. With a
-    shared ``settings.json.tmp`` two writers – the HUD's debounced save in
-    the main app and the credential save of the zwift_api_polling
-    subprocess, both targeting the same settings.json – wrote the SAME
-    temp file at the same time, and os.replace then published the
-    interleaved, corrupt result as the user's settings.
-
-    flush + fsync before the replace: without them the data may still sit
-    in the OS write cache while the rename is already committed, so a
-    power loss could leave an EMPTY settings.json – exactly the case this
-    function is meant to protect against. The directory entry is synced
-    too, so the rename itself survives a power loss (POSIX only; Windows
-    has no directory handle to sync)."""
-    tmp_path = f"{path}.{os.getpid()}.{next(_tmp_counter)}.tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        _replace_with_retry(tmp_path, path)
-        _fsync_directory(os.path.dirname(os.path.abspath(path)))
-    finally:
-        # Leave no stray temp file behind after a failed write
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    with _atomic_output(path) as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 def _fsync_directory(dir_path: str) -> None:
@@ -468,90 +506,32 @@ def _fsync_directory(dir_path: str) -> None:
         os.close(fd)
 
 
-def save_zwift_api_credentials(settings_file: str, username: str, password: str) -> bool:
-    """Update only the username/password fields of the "zwift_api" section.
-
-    Used by the zwift_api helper process after a successful login: with an
-    empty password once it is in the Windows Credential Manager, with the
-    real one only where that store is unavailable (the other fields – poll_interval,
-    separate_window – and the other sections are left untouched). The
-    "zwift_api" section is created when it does not exist yet.
-
-    Args:
-        settings_file: Path of the settings.json file.
-        username: The Zwift username to save.
-        password: The Zwift password to save (careful: plaintext), or "".
-
-    Returns:
-        True on success, False on error.
-    """
+def _save_section(path: str, section: str, changes: dict[str, Any]) -> bool:
     try:
-        data = _read_json(settings_file)
-    except (ValueError, RecursionError, OSError) as exc:
-        user_logger.warning(f"⚠ Zwift API adatok mentési hiba (olvasás): {exc}")
-        return False
-
-    if not isinstance(data, dict):
-        return False
-    section = data.get("zwift_api")
-    if not isinstance(section, dict):
-        section = {}
-    section["username"] = username
-    section["password"] = password
-    data["zwift_api"] = section
-
-    try:
-        _write_json_atomic(settings_file, data)
+        with _settings_lock(path):
+            data = _read_json(path)
+            if not isinstance(data, dict):
+                user_logger.warning("Érvénytelen beállításfájl, a mentés kimaradt.")
+                return False
+            if section == "zwift_api" and isinstance(data.get(section), dict):
+                data[section].update(changes)
+            else:
+                data[section] = changes
+            _write_json_atomic(path, data)
         return True
-    except (OSError, ValueError) as exc:  # ValueError: not encodable text
-        user_logger.warning(f"⚠ Zwift API adatok mentési hiba (írás): {exc}")
+    except (OSError, ValueError, RecursionError) as exc:
+        user_logger.warning("Mentési hiba (%s) %s", section, exc)
         return False
+
+
+def save_zwift_api_credentials(settings_file: str, username: str, password: str) -> bool:
+    """Replace credentials only, preserving polling and window preferences."""
+    return _save_section(settings_file, "zwift_api", {"username": username, "password": password})
 
 
 def save_hud_settings_only(settings_file: str, hud_config: HudConfig) -> bool:
-    """Update only the "hud" section of settings.json (no full overwrite).
-
-    Ensures the HUD settings (opacity, sound_volume, window_geometry) are
-    only persisted when ``save_hud_settings=True``. This way the user's
-    manual edits (ftp, device_name, etc.) are never clobbered by a HUD
-    position save.
-
-    Args:
-        settings_file: Path of the settings.json file.
-        hud_config: The HudConfig object currently in use.
-
-    Returns:
-        True on success, False on error.
-    """
-    if not hud_config.save_hud_settings:
-        # The user disabled HUD saving
-        return False
-
-    try:
-        data = _read_json(settings_file)
-    except (ValueError, RecursionError, OSError) as exc:
-        user_logger.warning(f"⚠ HUD beállítások mentési hiba (olvasás): {exc}")
-        return False
-
-    # Valid JSON but not a settings object (e.g. a list at the top level):
-    # data["hud"] = … would raise a TypeError, and this runs from the HUD's
-    # debounced auto-save, i.e. inside the Qt event loop.
-    if not isinstance(data, dict):
-        user_logger.warning(
-            f"⚠ HUD beállítások mentése kihagyva: a '{settings_file}' tartalma "
-            f"nem beállítás-objektum (hanem {type(data).__name__})."
-        )
-        return False
-
-    # Update only the "hud" section
-    data["hud"] = hud_config.to_dict()
-
-    try:
-        _write_json_atomic(settings_file, data)
-        return True
-    except (OSError, ValueError) as exc:  # ValueError: not encodable text
-        user_logger.warning(f"⚠ HUD beállítások mentési hiba (írás): {exc}")
-        return False
+    """Merge a HUD snapshot into the current on-disk settings if enabled."""
+    return hud_config.save_hud_settings and _save_section(settings_file, "hud", hud_config.to_dict())
 
 
 # ============================================================

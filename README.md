@@ -56,18 +56,25 @@ A program valós időben fogadja a teljesítmény (watt) és szívfrekvencia (bp
 ### Függőségek
 
 ```bash
-pip install -r requirements.txt
+# Alapcsomag BLE-vel és Zwifttel, HUD nélkül
+python -m pip install .
+
+# Fejlesztői telepítés ANT+ és HUD támogatással
+python -m pip install -e ".[dev,ant,ui]"
+
+# Teljes alkalmazás a Windows automatikus indításával
+python -m pip install ".[all]"
 ```
 
 | Csomag | Szükséges? | Funkció |
 |--------|-----------|---------|
-| `bleak` | Opcionális | BLE kommunikáció (ventilátor + BLE szenzorok) |
+| `bleak` | Alapcsomag | BLE kommunikáció (ventilátor + BLE szenzorok) |
 | `openant` | Opcionális | ANT+ kommunikáció (power meter, HR monitor) |
-| `requests` | Opcionális | Zwift API polling (`zwift_api_polling.py`, ha power/hr forrás `"zwiftudp"`) |
+| `requests` | Alapcsomag | Zwift API polling (`zwift_api_polling.py`, ha power/hr forrás `"zwiftudp"`) |
 | `pywinauto` | Opcionális | Zwift automatikus indítás (Windows – "Let's Go" gomb megnyomása) |
 | `PySide6` | Opcionális | HUD ablak (Star Trek LCARS stílusú Qt6 megjelenítő) |
 
-A program a rendelkezésre álló könyvtárak alapján automatikusan engedélyezi/letiltja az adatforrásokat. Nem kötelező mindet telepíteni.
+Válassz egy telepítési módot. A `requirements.txt` a teljes alkalmazás függőségeit telepíti a forrásból futtatáshoz. A korábbi `zwift` extra kompatibilitási okból megmaradt.
 
 ## Indítás
 
@@ -80,6 +87,15 @@ cp settings.example.json settings.json
 # ... settings.json szerkesztése ...
 python zwift_fan_controller.py
 ```
+
+Pip-telepítés után a `smart-fan-controller` paranccsal is indítható. A két belépési pont ugyanazt a konfigurációt választja. Egyedi fájlt így adhatsz meg.
+
+```bash
+smart-fan-controller --settings ./sajat/settings.json
+python -m smart_fan_controller.zwift_api --settings ./sajat/settings.json
+```
+
+A második parancs az önálló segédprogramot indítja. A főprogram szükség esetén automatikusan elindítja a saját példányát.
 
 ## Konfiguráció
 
@@ -220,7 +236,7 @@ main()
 | `zwift_fan_controller.py` | Fő program belépő (vékony – a logika a `smart_fan_controller/` csomagban) |
 | `zwift_api_polling.py` | Vékony belépő a Zwift API polling segédprocesszhez (a logika a `smart_fan_controller/zwift_api/` csomagban) |
 | `smart_fan_controller/zwift_api/` | Zwift HTTPS API polling csomag (automatikusan indul, ha power/hr forrás `"zwiftudp"`) |
-| `tests/` | Tesztkészlet (384 teszt): domain-logika, config, logging, BLE reconnect, async adatsík – `pytest tests/` |
+| `tests/` | Tesztkészlet: domain-logika, config, logging, BLE reconnect, async adatsík – `pytest tests/` |
 | `run.bat` / `setup_windows.bat` / `build_exe.bat` | Indítás / venv-telepítés / PyInstaller exe build (Windows) |
 | `settings.json` | Aktív beállítások (a Zwift fiók is itt, a `zwift_api` szekcióban) |
 | `settings.example.json` | Példa beállítások (alapértelmezett értékek) |
@@ -241,7 +257,7 @@ main()
 
 A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed Studio Xiao ESP32-C3/C6**) az [`esp32_firmware/`](esp32_firmware/) könyvtárban található – a kanonikus forrása a külön [manszabi/FanController_OTA_debug](https://github.com/manszabi/FanController_OTA_debug) repó (a két példányt szinkronban kell tartani; magyarázat: `esp32_firmware/BEVEZETO.md`). A Python program ezzel kommunikál BLE-n keresztül; az alábbi paraméterek a kompatibilitáshoz szükségesek.
 
-**Firmware v7.14.7** – főbb jellemzők:
+**Firmware v7.20.0** – főbb jellemzők:
 
 | Paraméter | Érték |
 |-----------|-------|
@@ -251,7 +267,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | Alapértelmezett PIN | `123456` |
 | Parancsformátum | `AUTH:<pin>`, `ROLLER:0/1`, `LEVEL:0` – `LEVEL:3`, `DIAG?`, `DIAGCLR` |
 | Deep sleep timeout | 1 óra inaktivitás után |
-| BLE zóna timeout | 12 perc BLE kapcsolat nélkül → minden lekapcsol (biztonsági) |
+| BLE zóna timeout | 12 perc BLE nélkül, aktív automatikus fokozatnál, visszaállítás után is. Kézi módban és csak a görgő használatakor nem indul el. |
 | OTA frissítés | BLE-n, CRC32-vel + health-checkkel (`esp32_firmware/sender/ota.py`) |
 
 **Zóna–relé megfeleltetés** (egyszerre mindig csak egy fan-relé aktív):
@@ -263,11 +279,13 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | 2 | 66% | FAN2 |
 | 3 | 100% | FAN3 |
 
-**Szükséges Arduino könyvtár:** OneButton (a többi: ESP32 Arduino core 3.1.3 beépített részei). Fordítás: `esp32_firmware/build.sh`.
+A [fordítási útmutató](esp32_firmware/README.md#fordítás-build) ESP32 Arduino core 3.3.11 és OneButton 2.6.1 verziót használ. Telepítéskor állíts be egyező, egyedi PIN-t a firmware-ben, a `ble_fan.pin_code` mezőben és a diagnosztikai, illetve OTA-eszközökben. A gyári PIN nyilvános.
 
 ## Leállítás
 
-`Ctrl+C` vagy ablak bezárás (a konzolablaké is). A program gondoskodik a tiszta leállításról: BLE disconnect, ANT+ node stop, subprocess terminate. Mindhárom esetben (HUD bezárás, Ctrl+C, ZwiftApp.exe kilépés) tricorder becsukás hang szól a leállás előtt.
+A HUD bezárása vagy a Ctrl+C elindítja a leállítást. A vezérlő először a `ROLLER:0`, utána a `LEVEL:0` parancsot próbálja elküldeni. A napló külön jelzi a sorba állítást, a GATT-írást és a firmware `ROLLER_OFF` visszajelzését. Ez utóbbi a szoftver állapotát igazolja. Régebbi firmware esetén a kikapcsolás visszaigazolás nélkül maradhat. Ha hiányzik a visszajelzés, ellenőrizd a kimeneteket.
+
+A zónavezérlő, a kiesésfigyelő vagy az aktív teljesítmény- és pulzusfeldolgozó hibája leállítja a vezérlést. A program megkísérli a lekapcsolást, hibát jelez és 1-es kóddal lép ki.
 
 ## Hibaelhárítás
 
@@ -282,8 +300,8 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 ## Tesztek
 
 ```bash
-pip install pytest
-pytest tests/
+python -m pip install -e ".[dev,ant]"
+python -m pytest
 ```
 
-A készlet 488 tesztet tartalmaz: tiszta domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE reconnect forgatókönyvek, valamint a teljes async adatsík (power minta → zóna parancs → dropout) és a Zwift protobuf dekóder.
+A tesztek a szenzoradatok fogadásától a zónadöntésen át a leállításig ellenőrzik a vezérlést. A firmware időzítésének és a csomagok sorrendjének vizsgálatához g++ szükséges. A próbapadi ellenőrzés lépéseit a [fejlesztői útmutató](DEVELOPMENT.md) tartalmazza.

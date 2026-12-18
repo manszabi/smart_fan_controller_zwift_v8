@@ -40,6 +40,8 @@ class ProtobufDecoder:
                 raise ValueError("Varint too long (corrupted data)")
             byte = self._data[self._pos]
             self._pos += 1
+            if shift == 63 and byte > 1:
+                raise ValueError("Varint exceeds 64 bits")
             result |= (byte & 0x7F) << shift
             if not (byte & 0x80):
                 return result
@@ -55,11 +57,13 @@ class ProtobufDecoder:
         self._pos += n
         return chunk
 
-    def fields(self) -> Generator[tuple[int, int, int | bytes], None, None]:
+    def fields(self, *, strict: bool = False) -> Generator[tuple[int, int, int | bytes], None, None]:
         """Yield (field_number, wire_type, value) tuples."""
         while self._pos < len(self._data):
             tag = self._read_varint()
             field_number = tag >> 3
+            if not 1 <= field_number < (1 << 29):
+                raise ValueError("Invalid protobuf field number")
             wire_type = tag & 0x07
             value: int | bytes
             if wire_type == 0:
@@ -72,6 +76,8 @@ class ProtobufDecoder:
             elif wire_type == 5:
                 value = self._read_bytes(4)
             else:
+                if strict:
+                    raise ValueError("Unsupported wire type")
                 break
             yield field_number, wire_type, value
 
@@ -80,10 +86,10 @@ class ProtobufDecoder:
         """Return {field_number: value} keeping the last value per field."""
         result: dict[int, int | bytes] = {}
         try:
-            for field_number, _wt, value in cls(data).fields():
+            for field_number, _wt, value in cls(data).fields(strict=True):
                 result[field_number] = value  # type: ignore[assignment]
         except (ValueError, struct.error):
-            pass
+            return {}  # Discard the whole partial record, including any rider ID.
         return result
 
 
@@ -107,6 +113,12 @@ def _parse_protobuf_player_state(data: bytes) -> dict[str, Any] | None:
     fields = ProtobufDecoder.parse_fields(data)
     if not fields:
         return None
+    # PlayerState uses varints for all five fields. Wrong wire types
+    # must not silently turn damaged sensor values into a valid zero.
+    for number in (_PS_FIELD_ID, _PS_FIELD_SPEED, _PS_FIELD_CADENCE_UHZ,
+                   _PS_FIELD_HEARTRATE, _PS_FIELD_POWER):
+        if number in fields and not isinstance(fields[number], int):
+            return None
     speed_mmh = _proto_to_int(fields.get(_PS_FIELD_SPEED, 0))
     cadence_uhz = _proto_to_int(fields.get(_PS_FIELD_CADENCE_UHZ, 0))
     state: dict[str, Any] = {

@@ -2,6 +2,17 @@
 
 A program a `settings.json` fájlból olvassa a beállításokat. Ha ez a fájl még nem létezik, az induláskor automatikusan létrejön a beépített **default sablonból** (`settings.default.json`) másolva. A kommentezett referenciát lásd: `settings.example.jsonc`.
 
+A `--settings PATH` a vezérlőnél és a Zwift-segédnél is felülírja az alapértelmezett helyet. A relatív útvonal az indítási könyvtárhoz képest értendő. Forrásból futtatva a projekt gyökerében, hordozható kiadásban az EXE mellett marad a fájl. Telepített csomagnál a felhasználó saját mappája az alapértelmezés.
+
+| Rendszer | Beállításfájl |
+|---|---|
+| Windows | `%APPDATA%\SmartFanController\settings.json` |
+| Linux | `$XDG_CONFIG_HOME/smart-fan-controller/settings.json` vagy `~/.config/smart-fan-controller/settings.json` |
+| macOS | `~/Library/Application Support/SmartFanController/settings.json` |
+
+Korábbi pip-telepítésből a meglévő fájlt másold át, vagy add meg az útvonalát. A program nem keres automatikusan jelszót más mappákban.
+
+
 ---
 
 ## Konfigurációs fájlok
@@ -41,6 +52,8 @@ A program kétféleképpen reagál a hibákra, attól függően, hogy **érték-
 
 > 🔤 **Elgépelt szekciónevek:** ha a fájl felső szintjén ismeretlen szekció szerepel (pl. `"power_zone"` a `"power_zones"` helyett), a program ⚠ figyelmeztetéssel nevesíti a logban – így az elgépelés nem veszik el csendben. Ugyanígy figyelmeztet, ha egy létező szekció **értéke** nem objektum (pl. `"power_zones": 42`, vagy egy elcsúszott idézőjel miatt szöveg lett): ilyenkor az egész szekció figyelmen kívül marad, és minden mezője az alapértelmezettre esik vissza.
 
+A HUD és a Zwift-segéd az olvasástól a fájlcseréig ugyanazt a `settings.json.lock` fájlt zárolja. Az üres fájl mentés után is megmarad. Az ideiglenes fájl és az új másolat POSIX rendszeren `0600` móddal, Windows alatt a tulajdonosnak hozzáférést adó védett jogosultságlistával készül. A mentés a Zwift-jelszó nyílt szöveges tárolásának kockázatát önmagában nem szünteti meg.
+
 > 🔒 **Atomikus mentés:** amikor a program ír a `settings.json`-ba (HUD beállítások, Zwift belépési adatok), azt temp fájl + átnevezés párossal, atomikusan teszi. Írás közbeni leállás (áramszünet, kill) így nem hagyhat csonka fájlt – vagy a régi, vagy az új teljes tartalom marad meg.
 
 ---
@@ -65,7 +78,7 @@ A program kétféleképpen reagál a hibákra, attól függően, hogy **érték-
 | `buffer_rate_hz` | int | 1–60 | 4 | Várt mintavételi frekvencia Hz-ben – a puffer méretkorlátját adja (`buffer_seconds × buffer_rate_hz`), az ablak hosszát nem (fallback). |
 | `dropout_timeout` | int | 1–300 | 5 | Adatforrás kiesés timeout másodpercben (fallback). |
 | `logging` | bool | – | true | Globális loggolás be/ki. Ha `false`, nincs sem fájl-, sem konzol-loggolás (teljes némaság) – csak az indítási összefoglaló jelenik meg. |
-| `log_directory` | string\|null | – | null | Log fájlok könyvtára. `null` = a program könyvtára. Fájlok: `smart_fan_controller.log`, `ble_devices.log`, `ant_devices.log`. Ha a megadott könyvtár nem létezik vagy nem írható, automatikusan a program könyvtárát használja. |
+| `log_directory` | string\|null | – | null | Log fájlok könyvtára. `null` = a beállításfájl könyvtára. Fájlok: `smart_fan_controller.log`, `ble_devices.log`, `ant_devices.log`. Ha a megadott könyvtár nem létezik vagy nem írható, automatikusan az alapértelmezett naplómappát használja. |
 
 ### Validációs viselkedés
 
@@ -89,16 +102,16 @@ figyelmeztetés (⚠) kerül a logba.
 mint `buffer_seconds × buffer_rate_hz`. Ha mégis, akkor a maximumra
 (`buffer_seconds × buffer_rate_hz`) csökken + ⚠. Ez minden példányosításnál
 érvényesül, nem csak betöltéskor.
-_Példa:_ `buffer_seconds=3`, `buffer_rate_hz=2` → max `6`; ha `minimum_samples=100`, akkor `6`-ra korrigálódik.
+_Példa:_ `buffer_seconds=3`, `buffer_rate_hz=2` → max `6`; ha `minimum_samples=100`, akkor `6`-ra korrigálódik. Az első átlag a hatodik mintánál készül. A tényleges minimum az indítási összefoglalóban látható.
 
 **`log_directory` kezelés:**
 
 | Bemenet | Eredmény | Figyelmeztetés |
 |---------|----------|----------------|
-| `null`, `"null"` string (kis/nagybetű, trimmelt), vagy hiányzó kulcs | program könyvtár | – (csendes) |
+| `null`, `"null"` string (kis/nagybetű, trimmelt), vagy hiányzó kulcs | beállításfájl könyvtára | – (csendes) |
 | Valódi útvonal (pl. `"/var/log"`) | trimmelve elmentve | – |
-| Üres / whitespace string (`""`, `"   "`) | program könyvtár | ⚠ üres érték |
-| Rossz típus (`123`, `true`, lista, dict) | program könyvtár | ⚠ string vagy null kell |
+| Üres / whitespace string (`""`, `"   "`) | beállításfájl könyvtára | ⚠ üres érték |
+| Rossz típus (`123`, `true`, lista, dict) | beállításfájl könyvtára | ⚠ string vagy null kell |
 
 **Runtime feloldás** (ha valódi útvonalat adtak meg):
 
@@ -106,7 +119,7 @@ _Példa:_ `buffer_seconds=3`, `buffer_rate_hz=2` → max `6`; ha `minimum_sample
 |---------|----------|----------------|
 | Könyvtár létezik, írható | használja | – |
 | Nem létezik, de létrehozható | létrehozza (szülőkkel), használja | – |
-| Nem hozható létre / nem írható | program könyvtár (fallback) | ⚠ nem elérhető |
+| Nem hozható létre / nem írható | alapértelmezett naplómappa | ⚠ nem elérhető |
 
 ---
 
@@ -195,7 +208,8 @@ Az ESP32 BLE vezérlőhöz való csatlakozás beállításai. A program `LEVEL:N
 
 > **Megjegyzés:** ezt a szekciót korábban `ble` néven hívták. A régi `ble` kulcsot a program még elfogadja (deprecation figyelmeztetéssel), de érdemes átnevezni `ble_fan`-ra.
 
-> **Firmware:** a projekthez tartozó `esp32_fan_controller.ino` (Xiao ESP32-C3, v5.2.0) alapértelmezetten a lenti UUID-kat és `123456` PIN-t használja. Ha az alapértékeket megtartod, csak a `device_name` mezőt kell beállítani (vagy hagyni `null`-on az auto-discoveryhez).
+> A mellékelt `FanController_OTA_debug.ino` (XIAO ESP32-C3/C6, 7.20.0) a vezérléshez és az OTA-hoz is PIN-t kér. Cseréld a nyilvános gyári értéket egyedire. Beállított PIN mellett kizárólag az `AUTH_OK` nyitja meg a vezérlést. `AUTH_LOCKED` esetén a program legalább 60 másodpercet vár, `AUTH_FAIL` után javítsd a PIN-t és indítsd újra a programot.
+
 
 | Mező | Típus | Tartomány | Alapértelmezett | Leírás |
 |------|-------|-----------|-----------------|--------|
@@ -207,11 +221,11 @@ Az ESP32 BLE vezérlőhöz való csatlakozás beállításai. A program `LEVEL:N
 | `command_timeout` | int | 1–30 | 3 | GATT write timeout (mp). |
 | `service_uuid` | string | – | `0000ffe0-...` | BLE service UUID. |
 | `characteristic_uuid` | string | – | `0000ffe1-...` | BLE characteristic UUID. |
-| `pin_code` | int/string/null | – | `"123456"` | Alkalmazás szintű PIN. `null` → nincs auth. |
+| `pin_code` | int/string/null | – | `"123456"` | Alkalmazás szintű PIN. `null` csak PIN nélküli eszköznél használható. |
 
 **Auto-discovery:** ha `device_name` `null`, üres, `"null"` vagy `"none"` (kis-nagybetű érzéketlen), a program automatikusan megkeresi a `service_uuid`-t hirdető eszközt. A talált eszközök a `ble_devices.log` fájlba kerülnek.
 
-**PIN kód:** megadható int-ként (`123456`) vagy string-ként (`"012345"` ha vezető nulla szükséges). Max 20 karakter. Az ESP32 firmware alapértelmezett PIN-je `123456` – ha módosítod az `esp32_fan_controller.ino`-ban (`BLE_AUTH_PIN`), itt is frissítsd.
+**PIN kód:** megadható int-ként (`123456`) vagy string-ként (`"012345"` ha vezető nulla szükséges). Max 20 karakter. Az ESP32 firmware alapértelmezett PIN-je `123456` – ha módosítod az `FanController_OTA_debug.ino`-ban (`BLE_AUTH_PIN`), itt is frissítsd.
 
 ---
 
@@ -240,6 +254,8 @@ Minden forrásnak saját buffer paraméterei vannak. Ha nincs megadva, a globál
 Tartományok forrásonként: `buffer_seconds` 1–60, `minimum_samples` 1–600,
 `buffer_rate_hz` 1–60, `dropout_timeout` 1–300 (azonosak a globális
 fallback mezőkével).
+
+A beépített Zwift-lekérdező használatakor a `zwiftUDP_dropout_timeout` legyen hosszabb a `zwift_api.poll_interval` értékénél. Ha kisebb vagy egyenlő, a vezérlő futás közben `ceil(2 × poll_interval + 5)` másodpercre emeli és figyelmeztet. Így 20 s periódus mellett 45 s a határ. Ez késlelteti a kiesés felismerését is. A JSON változatlan marad.
 
 **A `*_dropout_timeout` a HUD-ot is vezérli.** Ennyi csend után a forrás
 kijelzett watt/pulzus értéke „– – –” lesz, és ugyanekkor a forrás
@@ -453,6 +469,6 @@ Ha `close_at_zwiftapp_exe` értéke `true`, a program ~10 másodpercenként elle
 | `ble_devices.log` | Talált BLE eszközök (deduplikált, csak új eszközök kerülnek bele) | max. 2000 bejegyzés |
 | `ant_devices.log` | Talált ANT+ eszközök (deduplikált, device_type + device_id alapján) | – |
 
-A log fájlok helye a `global_settings.log_directory` beállítástól függ. Ha nincs megadva vagy nem elérhető, a program könyvtárába kerülnek.
+A log fájlok helye a `global_settings.log_directory` beállítástól függ. Ha nincs megadva vagy nem elérhető, az alapértelmezett naplómappába kerülnek.
 
 A `ble_devices.log` és `ant_devices.log` fájlok hasznosak a device_name / device_id beállításához: első futás wildcard módban, majd a logból kiolvasható a specifikus eszköz azonosító.

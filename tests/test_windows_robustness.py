@@ -65,7 +65,7 @@ def test_save_waits_out_a_short_file_lock(tmp_path):
         assert save_zwift_api_credentials(str(p), "u", "p")
     finally:
         timer.join()
-    assert os.listdir(tmp_path) == ["settings.json"]
+    assert sorted(os.listdir(tmp_path)) == ["settings.json", "settings.json.lock"]
 
 
 def test_console_never_fails_on_emoji(monkeypatch):

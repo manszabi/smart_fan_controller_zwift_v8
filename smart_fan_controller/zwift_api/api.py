@@ -123,6 +123,7 @@ class ZwiftAPIClient:
 
     def __init__(self, auth: ZwiftAuth, *, debug: bool = False):
         self._auth = auth
+        self._stale_world: int | None = None
         self._debug = debug
         self._session = requests.Session()
 
@@ -156,7 +157,8 @@ class ZwiftAPIClient:
         url = f"{ZWIFT_API_BASE}/relay/worlds/{world_id}/players/{rider_id}"
         resp = self._session.get(url, headers=self._headers(), timeout=10)
         if resp.status_code == 404:
-            return None  # player not in this world
+            self._stale_world = world_id
+            return None  # try profile discovery on the next scheduled poll
         if resp.status_code == 406:
             return None  # relay endpoint does not support the requested format
         if resp.status_code == 429:
@@ -171,7 +173,11 @@ class ZwiftAPIClient:
                 f"Player state response | Content-Type: {content_type!r} | "
                 f"bytes[:64]: {resp.content[:64]!r}"
             )
-        return _parse_protobuf_player_state(resp.content)
+        state = _parse_protobuf_player_state(resp.content)
+        if state is not None and state["riderId"] == rider_id:
+            self._stale_world = None
+            return state
+        return None
 
     def get_active_world(self, rider_id: int) -> int | None:
         """Try to determine the world the rider is currently in (1=Watopia etc.).
@@ -183,13 +189,22 @@ class ZwiftAPIClient:
         Falls back to the profile endpoint when the activities response is not
         valid JSON (e.g. protobuf) or contains no worldId.
         """
+        # Alternate discovery sources instead of hammering a stale world.
+        # Only one profile retry per miss, so activities can recover too.
+        if self._stale_world is not None:
+            stale = self._stale_world
+            profile_world = self._get_world_from_profile(rider_id)
+            self._stale_world = None
+            if profile_world and profile_world != stale:
+                return profile_world
+            return None
         url = f"{ZWIFT_API_BASE}/api/profiles/{rider_id}/activities"
         params = {"limit": 1}
         resp = self._session.get(
             url, headers=self._json_headers(), params=params, timeout=10
         )
         if resp.status_code in (404, 204):
-            return None
+            return self._get_world_from_profile(rider_id)
         if resp.status_code == 429:
             raise RateLimitError("Rate limited (429)")
         if resp.status_code == 401:
@@ -227,6 +242,10 @@ class ZwiftAPIClient:
         url = f"{ZWIFT_API_BASE}/api/profiles/{rider_id}"
         try:
             resp = self._session.get(url, headers=self._json_headers(), timeout=10)
+            if resp.status_code == 429:
+                raise RateLimitError("Rate limited (429)")
+            if resp.status_code == 401:
+                raise AuthExpiredError("Access token rejected (401)")
             if resp.status_code != 200:
                 return None
             content_type = resp.headers.get("Content-Type", "")

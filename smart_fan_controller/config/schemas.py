@@ -20,6 +20,11 @@ from typing import Any
 user_logger = logging.getLogger("user")
 
 
+def effective_minimum(requested: int, capacity: int) -> int:
+    """Keep the requested warm-up sample count up to the full buffer size."""
+    return max(1, min(requested, capacity))
+
+
 # ============================================================
 # ENUMS
 # ============================================================
@@ -177,14 +182,15 @@ class GlobalSettingsConfig:
         # minimum_samples <= buffer_seconds * buffer_rate_hz cross-validation
         if self.buffer_seconds > 0 and self.buffer_rate_hz > 0:
             max_samples = self.buffer_seconds * self.buffer_rate_hz
-            if self.minimum_samples > max_samples:
+            applied = effective_minimum(self.minimum_samples, max_samples)
+            if self.minimum_samples != applied:
                 user_logger.warning(
                     f"⚠ Érvénytelen minimum_samples ({self.minimum_samples}) – "
-                    f"nagyobb, mint buffer_seconds * buffer_rate_hz "
+                    f"az érvényes tartomány 1 és a buffer_seconds * buffer_rate_hz között van "
                     f"({self.buffer_seconds} * {self.buffer_rate_hz} = {max_samples}). "
-                    f"minimum_samples {max_samples}-re állítva."
+                    f"minimum_samples {applied}-re állítva."
                 )
-                self.minimum_samples = max_samples
+                self.minimum_samples = applied
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "GlobalSettingsConfig":
@@ -367,14 +373,12 @@ class BleConfig:
                 kwargs["pin_code"] = str(pc)
                 if len(str(pc)) < 6:
                     user_logger.warning(
-                        f"⚠ pin_code int-ként megadva ({pc}) → \"{str(pc)}\". "
-                        f"Ha vezető nullákra van szükség, string-ként add meg: "
-                        f"\"pin_code\": \"{pc:06d}\""
+                        "Rövid számmal megadott PIN. A vezető nullákhoz adj meg szöveget."
                     )
             elif isinstance(pc, str) and pc.isdigit() and 0 < len(pc) <= 20:
                 kwargs["pin_code"] = pc
             else:
-                user_logger.warning(f"⚠ Érvénytelen 'pin_code' érték: {pc!r}")
+                user_logger.warning("Érvénytelen pin_code. 1–20 számjegy szükséges.")
 
         return cls(**kwargs)
 
@@ -424,14 +428,15 @@ class DatasourceConfig:
             brz = getattr(self, f"{prefix}_buffer_rate_hz")
             if bs > 0 and brz > 0:
                 max_samples = bs * brz
-                if ms > max_samples:
+                applied = effective_minimum(ms, max_samples)
+                if ms != applied:
                     user_logger.warning(
                         f"⚠ [{prefix}] Érvénytelen minimum_samples ({ms}) – "
-                        f"nagyobb, mint buffer_seconds * buffer_rate_hz "
+                        f"az érvényes tartomány 1 és a buffer_seconds * buffer_rate_hz között van "
                         f"({bs} * {brz} = {max_samples}). "
-                        f"{prefix}_minimum_samples {max_samples}-re állítva."
+                        f"{prefix}_minimum_samples {applied}-re állítva."
                     )
-                    setattr(self, f"{prefix}_minimum_samples", max_samples)
+                    setattr(self, f"{prefix}_minimum_samples", applied)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "DatasourceConfig":

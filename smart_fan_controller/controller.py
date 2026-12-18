@@ -215,7 +215,7 @@ class FanController:
                 user_logger.info("🤖 Automatikus mód BE")
         if send is not None:
             await send_zone(send, queue)
-            user_logger.info(f"→ Zóna elküldve (manuális): LEVEL:{send}")
+            user_logger.info(f"→ Zóna sorba állítva (manuális): LEVEL:{send}")
         elif self._zone_event is not None:
             # Let the zone controller decide from the current data at once
             self._zone_event.set()
@@ -638,7 +638,7 @@ class FanController:
             emit(
                 f"💪 Power buffer ({ds.power_source.upper()}): "
                 f"{power_buf['buffer_seconds']}s | "
-                f"minta: {power_buf['minimum_samples']} | "
+                f"minimum minta: {power_buf['minimum_samples']} | "
                 f"rate: {power_buf['buffer_rate_hz']}Hz | "
                 f"dropout: {power_buf['dropout_timeout']}s"
             )
@@ -648,7 +648,7 @@ class FanController:
             emit(
                 f"❤️  HR buffer    ({ds.hr_source.upper()}): "
                 f"{hr_buf['buffer_seconds']}s | "
-                f"minta: {hr_buf['minimum_samples']} | "
+                f"minimum minta: {hr_buf['minimum_samples']} | "
                 f"rate: {hr_buf['buffer_rate_hz']}Hz | "
                 f"dropout: {hr_buf['dropout_timeout']}s"
             )
@@ -681,6 +681,21 @@ class FanController:
         """The controller's main asyncio coroutine – starts everything and waits."""
         self._loop = asyncio.get_running_loop()
         self._tasks = []
+        try:
+            async with asyncio.TaskGroup() as group:
+                if self._running:
+                    self._start_tasks(group)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            user_logger.critical("Vezérlési hiba, a ventilátor leállítását kérem.")
+            raise
+        finally:
+            self._running = False
+            self._shutdown_evt.set()
+            await self._shutdown_fan()
+
+    def _start_tasks(self, group: asyncio.TaskGroup) -> None:
         s = self.settings
         ds: DatasourceConfig = s["datasource"]
         hrz_cfg: HeartRateZonesConfig = s["heart_rate_zones"]
@@ -712,7 +727,7 @@ class FanController:
         # a dead HUD until Zwift finished starting. The launch now runs
         # beside everything else; its blocking waits break on _shutdown_evt.
         self._tasks.append(
-            asyncio.create_task(
+            group.create_task(
                 _guarded_task(
                     asyncio.to_thread(self._ensure_zwift_running),
                     "ZwiftAutoLaunch",
@@ -752,7 +767,7 @@ class FanController:
         ble_fan = BLEFanOutputController(s)
         self._ble_fan = ble_fan
         self._tasks.append(
-            asyncio.create_task(
+            group.create_task(
                 _guarded_task(
                     ble_fan.run(zone_cmd_queue),
                     "BLEFanOutput",
@@ -772,7 +787,7 @@ class FanController:
             ble_power = BLEPowerInputHandler(s, raw_power_queue)
             self._ble_power = ble_power
             self._tasks.append(
-                asyncio.create_task(
+                group.create_task(
                     _guarded_task(
                         ble_power.run(),
                         "BLEPowerInput",
@@ -788,7 +803,7 @@ class FanController:
             ble_hr = BLEHRInputHandler(s, raw_hr_queue)
             self._ble_hr = ble_hr
             self._tasks.append(
-                asyncio.create_task(
+                group.create_task(
                     _guarded_task(
                         ble_hr.run(),
                         "BLEHRInput",
@@ -830,7 +845,7 @@ class FanController:
             # Start the Zwift API polling subprocess
             self._start_zwift_subprocess("zwift_api_polling")
             self._tasks.append(
-                asyncio.create_task(
+                group.create_task(
                     _guarded_task(
                         self._supervise_zwift_subprocess("zwift_api_polling"),
                         "ZwiftSupervisor",
@@ -843,7 +858,7 @@ class FanController:
             zwiftudp = ZwiftUDPInputHandler(s, raw_power_queue, raw_hr_queue)
             self._zwift_udp = zwiftudp
             self._tasks.append(
-                asyncio.create_task(
+                group.create_task(
                     _guarded_task(
                         zwiftudp.run(),
                         "ZwiftUDPInput",
@@ -872,7 +887,7 @@ class FanController:
         # --- Processing and controller coroutines ---
         if power_source is not None:
             self._tasks.append(
-                asyncio.create_task(
+                group.create_task(
                     _guarded_task(
                         power_processor_task(
                             raw_power_queue,
@@ -884,6 +899,7 @@ class FanController:
                             power_zones,
                         ),
                         "PowerProcessor",
+                        critical=True,
                     ),
                     name="PowerProcessor",
                 )
@@ -893,7 +909,7 @@ class FanController:
 
         if hr_source is not None and hr_enabled:
             self._tasks.append(
-                asyncio.create_task(
+                group.create_task(
                     _guarded_task(
                         hr_processor_task(
                             raw_hr_queue,
@@ -905,6 +921,7 @@ class FanController:
                             hr_zones,
                         ),
                         "HRProcessor",
+                        critical=True,
                     ),
                     name="HRProcessor",
                 )
@@ -913,7 +930,7 @@ class FanController:
             logger.info("HR processor kihagyva (hr_source: %s, hr_enabled: %s)",
                         hr_source, hr_enabled)
         self._tasks.append(
-            asyncio.create_task(
+            group.create_task(
                 _guarded_task(
                     zone_controller_task(
                         state,
@@ -923,12 +940,13 @@ class FanController:
                         zone_event,
                     ),
                     "ZoneController",
+                    critical=True,
                 ),
                 name="ZoneController",
             )
         )
         self._tasks.append(
-            asyncio.create_task(
+            group.create_task(
                 _guarded_task(
                     dropout_checker_task(
                         state,
@@ -942,6 +960,7 @@ class FanController:
                         cooldown_ctrl,
                     ),
                     "DropoutChecker",
+                    critical=True,
                 ),
                 name="DropoutChecker",
             )
@@ -950,17 +969,6 @@ class FanController:
         user_logger.info("")
         user_logger.info("🚴 Figyelés elindítva... (Ctrl+C a leállításhoz)")
         user_logger.info("")
-
-        try:
-            if self._tasks:
-                await asyncio.gather(*self._tasks)
-            else:
-                while self._running:
-                    await asyncio.sleep(1)
-        except asyncio.CancelledError:
-            pass
-        finally:
-            await self._shutdown_fan()
 
     async def _shutdown_fan(self) -> None:
         """Stop the fan and the roller, then release the BLE link.
@@ -977,17 +985,29 @@ class FanController:
         self._ble_fan = None
 
         async def _sequence() -> None:
-            # Send LEVEL:0 before shutdown – turn the fan off
-            try:
-                await ble_fan._write_level(0)
-                user_logger.info("✓ Ventilátor leállítva (LEVEL:0)")
-            except Exception as exc:
-                logger.warning(f"LEVEL:0 küldése sikertelen leállításkor: {exc}")
-            try:
-                await ble_fan._write_raw("ROLLER:0")
-                user_logger.info("✓ Görgő leállítva (ROLLER:0)")
-            except Exception as exc:
-                logger.warning(f"ROLLER:0 küldése sikertelen leállításkor: {exc}")
+            # ROLLER:0 cancels any pending transition and cuts both outputs.
+            # Reserve time for LEVEL:0 on older firmware and for disconnect.
+            for command in ("ROLLER:0", "LEVEL:0"):
+                try:
+                    async with asyncio.timeout(self.SHUTDOWN_FAN_TIMEOUT * 0.35):
+                        written = (await ble_fan._write_raw(command) if command == "ROLLER:0"
+                                   else await ble_fan._write_level(0))
+                    if written:
+                        user_logger.info("GATT írás sikeres (%s)", command)
+                    else:
+                        user_logger.warning("Nem igazolt GATT írás (%s)", command)
+                except Exception as exc:
+                    logger.warning("BLE leállítási hiba (%s) %s", command, exc)
+            ack = getattr(ble_fan, "off_confirmed", None)
+            if ack is not None and not ack.is_set():
+                try:
+                    await asyncio.wait_for(ack.wait(), self.SHUTDOWN_FAN_TIMEOUT * 0.1)
+                except TimeoutError:
+                    pass
+            if ack is not None and ack.is_set():
+                user_logger.info("✓ A firmware visszaigazolta a kimenetek kikapcsolását.")
+            else:
+                user_logger.warning("A leállítást az eszköz nem igazolta vissza.")
             await ble_fan.disconnect()
 
         try:

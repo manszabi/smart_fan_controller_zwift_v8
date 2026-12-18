@@ -21,18 +21,23 @@ A `send_part()` a `0xFC` part-vége csomagba mostantól **4 byte CRC32-t** is te
 A CRC `zlib.crc32` — pontosan egyezik a firmware `crc32_zlib()`-jével
 (önteszt: `crc32("123456789") == 0xCBF43926`).
 
-Az **újraküldés** külön kód nélkül működik: ha a fogadó CRC-hibát talál, ugyanazt
-a partot kéri újra `0xF1`-gyel, amit a meglévő `handle_rx` → `send_part(nxt)`
-automatikusan kiszolgál. Hibás vonalon `MAX_PART_RETRY` (firmware: 5) felett az
-eszköz abortál (`0x0F "ERR: CRC fail part N"`), amit a küldő kiír és kilép.
+## Átvitel és kilépési kódok
 
-## Bontás OTA közben (`[FIX-21]`)
+Kapcsold ki a görgőt és a ventilátort, zárd be a vezérlőt, majd futtasd a
+küldőt. A 7.20.0 firmware aktív kimenettel elutasítja az OTA-t. A küldő
+sorrendben dolgozza fel a `0xF1` kéréseket, részenként legfeljebb ötször
+ismétel. Írásra vagy a következő kérésre 30, telepítési eredményre 90,
+sikerjelzés utáni bontásra 20 másodpercet vár.
 
-Ha az eszköz a feltöltés közben **eredmény (`0x0F`) nélkül bont** (reset,
-áramszünet, hatótávon kívül kerülés), a küldő eddig a `while not ota_done`
-ciklusban **örökké várt**. Mostantól az eredményre *vagy* a bontásra vár
-(amelyik előbb jön), és bontáskor `OTA FAILED — az eszköz eredmény nélkül
-bontott` üzenettel kilép.
+- `0` – az összes rész elküldve, `OTA done` megérkezett és a kapcsolat bontva.
+  Újracsatlakozás után a `diag_client.py` segítségével ellenőrizd a stabil verziót.
+- `1` – hiba, időtúllépés vagy hiányzó nyugta. Ismétlés előtt ellenőrizd az eszközt.
+- `2` – hibás argumentum, cím vagy hiányzó fájl. `130` – felhasználói megszakítás.
+
+Csak a `run.bat` vár billentyűre. A kilépési kódot továbbadja.
+A Windows-indító a projekt gyökerének `.venv` környezetét használja.
+Ellenőrizd a címet és a fájlnevet, az alapértelmezett PIN-t telepítéskor
+cseréld egyedire a firmware-ben és a hozzá kapcsolódó programokban.
 
 ## PIN-es hitelesítés (`[FIX-22]`, firmware ≥ 7.19.0)
 
@@ -77,4 +82,4 @@ python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin" --pin 123456
 ```
 
 A feltöltendő fájl a sima **`*.ino.bin`** app-image (0xE9 magic) legyen — lásd a
-fő `OTA_TROUBLESHOOTING.md`-t. Hibakereséshez a fájl tetején `DEBUG = True`.
+fő `OTA_TROUBLESHOOTING.md`-t.

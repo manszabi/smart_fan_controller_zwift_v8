@@ -1,14 +1,15 @@
 """Rolling averaging – pure domain logic (no Qt/BLE/IO dependencies).
 
 ``_RollingAverager`` and its subclasses compute rolling averages from
-incoming numeric samples. They rely only on the standard library
-(``collections.deque``, ``logging``), so they are testable on their own.
+incoming numeric samples. They share the sample limit with the settings schema.
 """
 from __future__ import annotations
 
 import logging
 import time
 from collections import deque
+
+from smart_fan_controller.config.schemas import effective_minimum
 
 # Internal debug logs go to the project's named logger (not the root),
 # consistent with the other modules.
@@ -53,7 +54,7 @@ class _RollingAverager:
         buffer: Deque of samples (at most buffer_seconds × buffer_rate_hz).
         window_seconds: Length of the time window in seconds.
         minimum_samples: Desired minimum sample count for a valid average.
-        effective_minimum: Actually applied minimum (cap: buffersize // 2).
+        effective_minimum: Actually applied minimum (cap: buffersize).
         buffersize: Maximum size of the buffer.
     """
 
@@ -71,8 +72,7 @@ class _RollingAverager:
         # Arrival time of each sample, in lockstep with buffer
         self._times: deque[float] = deque()
         self.minimum_samples = minimum_samples
-        # Guard: effective_minimum never exceeds half of the buffer
-        self.effective_minimum = min(self.minimum_samples, max(1, self.buffersize // 2))
+        self.effective_minimum = effective_minimum(minimum_samples, self.buffersize)
         self._label = label
         # Running sum: O(1) averaging per sample instead of summing the
         # whole buffer each time. Exact for the integer samples the

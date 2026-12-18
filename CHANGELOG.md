@@ -14,6 +14,13 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ## [Unreleased]
 
+### Vezérlési és adatkezelési javítások
+
+- A BLE-kliens beállított PIN mellett megvárja az `AUTH_OK` választ. Leállításkor a főrelé kikapcsolását kéri először. A kritikus feldolgozó hibáját a HUD és a kilépési kód is jelzi.
+- Az ANT+ nyomatékoldal kezeli a számlálóátfordulást. Az átlagolás megvárja a beállított mintaszámot. A Zwift-kezelő eldobja a sérült választ, új világot keres 404 után és összehangolja a kiesési határt a lekérdezéssel.
+- A mentés folyamatok között zárolt, a konfiguráció privát fájlként készül. A PIN értéke kimarad a figyelmeztetésekből. A telepített alkalmazás és a segéd közös felhasználói mappát használ, mindkettő érti a `--settings` kapcsolót.
+- A 7.20.0 firmware és a Windows OTA-küldő rögzített közös verzióját, a két XIAO fordítást és az önálló wheel-telepítést a CI ellenőrzi.
+
 ### Hozzáadva
 
 - **Manuális ventilátor-vezérlés a HUD jobb klikk menüjéből**: új *Auto* /

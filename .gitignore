@@ -218,6 +218,7 @@ settings.json
 settings.json.incorrect
 # Felbeszakadt mentes atmeneti fajlja (szinten tartalmazhat jelszot)
 settings.json.*.tmp
+settings.json.lock
 
 # Generalt log fajlok (a *.log mar fent ignoralt, itt csak egyertelmusites):
 smart_fan_controller.log

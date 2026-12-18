@@ -35,10 +35,7 @@ pip install -e ".[all]"
 pip install -e ".[dev]"
 ```
 
-Minimál környezet (pl. CI, Raspberry Pi): a futtatáshoz **egyetlen külső
-csomag sem kötelező** – a program a hiányzó könyvtárak (bleak, openant,
-requests, PySide6, pywinauto) függvényében automatikusan kapcsolja ki az
-érintett funkciókat. A tesztek is lefutnak csupasz Pythonnal (lásd lent).
+Az alapcsomag része a Bleak és a requests. A `.[dev]` önmagában elég a HUD nélküli tesztekhez. A `.[dev,ant,ui]` az OpenANT dekóderét és a valódi Qt felületet is teszteli. A `zwift` extra kompatibilitási okból maradt meg.
 
 Windows-kényelmi szkriptek: `setup_windows.bat` (venv + függőségek),
 `run.bat` (indítás), `build_exe.bat` (PyInstaller exe a
@@ -49,8 +46,8 @@ Windows-kényelmi szkriptek: `setup_windows.bat` (venv + függőségek),
 ## 2. Tesztek futtatása
 
 ```bash
-pytest tests/            # teljes készlet (~3 s)
-pytest tests/ -q -rs     # tömör kimenet + skip-okok
+python -m pytest         # alkalmazás és firmware-próbák
+python -m pytest -rs     # tömör kimenet + skip-okok
 pytest tests/test_core.py -k cooldown -v   # célzott futtatás
 ```
 
@@ -58,6 +55,8 @@ A készlet felépítése:
 
 | Fájl | Tartalom |
 |---|---|
+| `tests/test_review.py` | Hitelesítés, leállítás, ANT+ nyomaték, időzítés, sérült adatok, világváltás, mentés két folyamatból és Windows-jogosultságok |
+| `esp32_firmware/tests/` | Szimulált OTA-küldés és C++ időzítés. A C++ próbához g++ szükséges. |
 | `tests/test_core.py` | Domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE fan reconnect forgatókönyvek |
 | `tests/test_pipeline.py` | A teljes async adatsík (minta → zóna parancs → dropout), UDP fogadó, protobuf dekóder, backoff |
 | `tests/test_manual_mode.py` | Manuális mód (Auto/Manual, kézi zóna, végponttól végpontig) és a kiesett forrás egységes kijelzés-törlése |
@@ -80,9 +79,7 @@ A `.github/workflows/tests.yml` minden push/PR esetén négy jobot futtat:
 | `lint` | `ruff` szűk, hibaosztály-orientált szabálykészlettel (nem stílus-ellenőrzés) |
 | `package` | wheel építése + annak ellenőrzése, hogy a fontok, hangok és a `settings.default.json` tényleg benne vannak |
 
-A `core` job szándékosan telepíti a `zwift` extrát is: a
-`smart_fan_controller.zwift_api` importidőben kéri a `requests`-et, arra
-nincs (és ne is legyen) stub.
+A `package` feladat külön virtuális környezetbe telepíti a wheelt. A forrásfán kívül kipróbálja mindkét belépési pontot és a gyári konfiguráció létrehozását.
 
 Linuxon a `hud` job külön telepíti a Qt futásidejű könyvtárait
 (`libegl1`, `libgl1`, `libxkbcommon0`, `libdbus-1-3`, `libfontconfig1`,
@@ -94,11 +91,11 @@ Helyben ugyanez reprodukálható:
 
 ```bash
 # core job (headless)
-python -m venv .venv-core && .venv-core/bin/pip install -e ".[dev,zwift]"
+python -m venv .venv-core && .venv-core/bin/pip install -e ".[dev]"
 .venv-core/bin/pytest
 
 # hud job
-pip install -e ".[dev,zwift,ui]"
+pip install -e ".[dev,ant,ui]"
 QT_QPA_PLATFORM=offscreen pytest
 
 # lint job
@@ -283,7 +280,7 @@ sphinx-build -b html docs docs/_build/html
 # eredmény: docs/_build/html/index.html
 ```
 
-A `conf.py` a nem telepített opcionális függőségeket (PySide6, bleak,
+A `conf.py` a nem telepített függőségeket (PySide6, bleak,
 openant, pywinauto) `autodoc_mock_imports`-szal mockolja, így a generálás
 csupasz Python + Sphinx környezetben is működik. A generált `docs/_build/`
 nem kerül verziókövetésbe (`.gitignore`). Új modul hozzáadásakor vedd fel a
@@ -303,3 +300,27 @@ Ha most ismerkedsz a kódbázissal, ebben a sorrendben érdemes olvasni:
 4. `controller.py` `run()` – hogyan áll össze az egész.
 5. `handlers/_ble.py` – a legösszetettebb I/O-réteg (fan + szenzorok).
 6. `ui/window.py` `_update()` – a HUD frissítési ciklusa.
+
+## Firmware és eszközök szinkronizálása
+
+A [firmware-repó](https://github.com/manszabi/FanController_OTA_debug) és az `esp32_firmware/` azonos forrást, Python-eszközöket, Windows-indítót és teszteket tartalmaz. Minden módosítást vezess át mindkét helyen. A firmware-commit legyen előbb elérhető a GitHubon. A főprojekt gyökeréből, a megfelelő firmware-commitot tartalmazó szomszédos munkakönyvtár esetén a frissítés és az ellenőrzés így fut.
+
+```bash
+git -C ../FanController_OTA_debug rev-parse HEAD > esp32_firmware/UPSTREAM_COMMIT
+python tools/check_firmware_sync.py ../FanController_OTA_debug
+TARGET=c3 ./esp32_firmware/build.sh --warnings all
+TARGET=c6 ./esp32_firmware/build.sh --warnings all
+```
+
+A `firmware.yml` mindkét célt lefordítja és a rögzített verzióhoz hasonlítja a fájlokat. A kivételeket a [bevezető](esp32_firmware/BEVEZETO.md) sorolja fel. Ha a firmware-ág beolvasztásakor új commit keletkezik, rögzítsd a végleges azonosítót és ellenőrizd újra az egyezést.
+
+### Próbapadi ellenőrzés kiadás előtt
+
+Terhelés nélkül, a megfelelő lapkán ellenőrizd a visszaállított fokozatot, a 12 perces határ előtti visszacsatlakozást, a kézi módot és a kikapcsolás visszajelzését. Az OTA átvitelét szakítsd meg adatküldés közben, az utolsó rész után és a telepítés közben a BLE-kapcsolat bontásával, folyamatos tápellátás mellett. A félbemaradt átvitelből térjen vissza a normál vezérlés. A megkezdett telepítés után ellenőrizd az újraindulást, majd a stabil verziót a `diag_client.py` eszközzel. Külön ellenőrizd az ANT+ adatokat ismert teljesítményű felvétellel és a Zwiftet élő világváltás közben.
+
+### Ellenőrzött műszaki források
+
+- [OpenANT 1.3.4](https://pypi.org/project/openant/1.3.4/) – a `devices/common.py` és a `devices/power_meter.py` eseménysorrendje és számlálói. A 0x12 oldal szögsebessége és nyomatéka a 16 bites különbségekből adódik. Egy másodpercen belüli 0x10 mintánál a pillanatnyi érték kap elsőbbséget.
+- [Bleak GATT](https://bleak.readthedocs.io/en/latest/api/client.html), [Arduino sketch](https://docs.arduino.cc/arduino-cli/sketch-specification/) és [ESP32 3.3.11 buildszabályok](https://github.com/espressif/arduino-esp32/blob/3.3.11/platform.txt).
+- [Protobuf kódolás](https://protobuf.dev/programming-guides/encoding/) és [a közösségi PlayerState séma](https://github.com/zoffline/zwift-offline/blob/master/protobuf/udp-node-msgs.proto).
+- [TaskGroup](https://docs.python.org/3/library/asyncio-task.html#task-groups), [flock](https://docs.python.org/3/library/fcntl.html#fcntl.flock), [Windows locking](https://docs.python.org/3/library/msvcrt.html#msvcrt.locking), [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) és [Windows SID-ek](https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-strings).

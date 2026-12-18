@@ -87,7 +87,7 @@ def test_unencodable_text_does_not_crash_the_hud_save(tmp_path):
     p = _settings(tmp_path, raw)
     assert save_hud_settings_only(str(p), HudConfig(save_hud_settings=True)) is False
     assert p.read_text(encoding="utf-8") == raw
-    assert os.listdir(tmp_path) == ["settings.json"]
+    assert sorted(os.listdir(tmp_path)) == ["settings.json", "settings.json.lock"]
 
 
 def test_password_value_is_not_logged(tmp_path, warnings):

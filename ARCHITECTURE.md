@@ -105,7 +105,7 @@
                            │
                            ▼
               ┌────────────────────────┐
-              │   ESP32-C3 Firmware    │
+              │   ESP32-C3/C6 Firmware │
               │   (Xiao SEEED Studio)  │
               │                        │
               │  BLE Szerver (FFE0)    │
@@ -113,12 +113,12 @@
               │                        │
               │  Z0: Mind KI           │
               │  Z1: VENT1 (33%)       │
-              │  Z2: VENT1+VENT2 (66%) │
-              │  Z3: VENT1+2+3 (100%)  │
+              │  Z2: VENT2 (66%)       │
+              │  Z3: VENT3 (100%)      │
               │                        │
-              │  + OTA, WebSerial      │
-              │  + WiFi AP/STA         │
-              │  + Melyal. (30perc)    │
+              │  + BLE OTA, CRC32      │
+              │  + DIAG? (BLE)         │
+              │  + Melyal. (1 ora)     │
               │  + Kezi gomb           │
               └────────────────────────┘
 ```
@@ -182,6 +182,8 @@ AKTIV (idozito fut)
 | AsyncioThread    | daemon     | Osszes async feladat (BLE, feldolgozas, vezerles)|
 | ANT+ szal        | daemon     | openant blokkolo ciklus (queue-n keresztul hidal) |
 
+Az `asyncio.TaskGroup` felügyeli a vezérlő feladatait. A BLE- és UDP-kezelők átmeneti hibánál önállóan újrapróbálkoznak. A négy aktív feldolgozó közül bármelyik váratlan befejezésekor a csoport megszakítja a többi feladatot. A vezérlő `finally` ága időkorláttal küldi el a `ROLLER:0` és `LEVEL:0` parancsokat, majd bontja a kapcsolatot. A HUD a saját szálán jelzi a hibát. A firmware `ROLLER_OFF` üzenete szoftveres visszaigazolás.
+
 **Szinkronizacio:**
 - `asyncio.Queue` - adatfolyam bemeneti kezelok es feldolgozok kozott
 - `asyncio.Lock` - megosztott vezerlo allapot vedelem
@@ -224,6 +226,8 @@ smart_fan_controller/
 ├── earlylog.py          # EarlyLogBuffer: korlatozott korai log-puffer – leaf modul
 │
 ├── config/
+│   ├── paths.py         # Kozos utvonal a vezerlo es a Zwift-seged szamara
+│   ├── _windows_file.py # Vedett fajl letrehozasa Windows alatt
 │   ├── loader.py        # load_settings(), validacio, save_hud/zwift helperek
 │   ├── schemas.py       # Beallitas dataclass-ok + DEFAULT_SETTINGS
 │   └── settings.default.json
@@ -290,10 +294,9 @@ smart_fan_controller/
   a `raw_power_queue` / `raw_hr_queue`-ba ir; a feldolgozok forrasfuggetlenek.
 - **Feldolgozo task-ok egy helyen**: a `processors/processors.py` tartalmazza a 4
   async task-ot (teljesitmeny/pulzus feldolgozo, zona vezerlo, dropout figyelo).
-- **Atomikus settings-mentes**: a `settings.json` frissitese temp fajl + `os.replace`
-  parossal tortenik – iras kozbeni leallas (aramszunet) nem hagyhat csonka fajlt.
+- **Atomikus settings-mentes**: a `settings.json.lock` az olvasastol a csereig ved a masik folyamat irasa ellen. Az ideiglenes fajlra `fsync`, majd `os.replace` kovetkezik.
 - **Modern alap**: Python 3.11+ (`StrEnum`, beepitett `TimeoutError`), bleak 3.x,
-  PySide6 6.5+ (nativ ablakmozgatas/atmeretezes: `startSystemMove`/`startSystemResize`);
+  PySide6 6.12+ (nativ ablakmozgatas/atmeretezes: `startSystemMove`/`startSystemResize`);
   a config dataclass-ok `slots=True`-val futnak.
 - **Bemert HUD-meretezes**: a `HUDWindow` induláskor bemeri a tartalom valodi
   meretigenyet (`_calibrate_sizing`) – ebbol jon a skala alapmerete es az ablak

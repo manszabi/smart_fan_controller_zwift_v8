@@ -3,7 +3,7 @@
 ``main()`` starts the whole application:
   1. Windows-specific asyncio event loop policy
   2. Early logging (buffering before the settings load)
-  3. Settings load (next to the exe when frozen, next to the script otherwise)
+  3. Settings load (shared path policy or --settings)
   4. Logging finalized per global_settings.logging
   5. FanController asyncio run on a separate daemon thread
   6. PySide6 HUD on the main thread (headless mode runs without a HUD)
@@ -14,6 +14,7 @@ module only manages the lifecycle and thread/Qt coordination.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import atexit
 import os
@@ -151,7 +152,7 @@ async def _run_until_shutdown(
     On shutdown the controller task is NOT cancelled right away: by the
     time the event is set, FanController.stop() has already cancelled the
     controller's own tasks, and run() is busy in its ``finally`` block
-    sending LEVEL:0 / ROLLER:0 to the fan. Cancelling it at that moment
+    sending ROLLER:0 / LEVEL:0 to the fan. Cancelling it at that moment
     aborted the fan-stop sequence and left the fan running at its last
     level. It gets ``drain_timeout`` seconds to finish on its own and is
     only cancelled after that.
@@ -178,25 +179,25 @@ async def _run_until_shutdown(
         controller_task.result()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    from smart_fan_controller.config.paths import resolve_settings_path
+
     make_console_lossy()
+    parser = argparse.ArgumentParser(description="Smart Fan Controller", allow_abbrev=False)
+    parser.add_argument("--settings", metavar="PATH", help="A settings.json elérési útja")
+    args, qt_args = parser.parse_known_args(argv)
     # Early logging: logs before the settings load are buffered in memory
     # because the logging flag is not known yet. logging:false then creates
     # no stray log file, while logging:true loses no early warnings.
     setup_early_logging()
 
-    # PyInstaller frozen exe: settings.json is looked up next to the exe
-    if getattr(sys, 'frozen', False):
-        _exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        _settings_path = os.path.join(_exe_dir, "settings.json")
-    else:
-        # Directory of the main entry script (the package parent), not this module.
-        _script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        _settings_path = os.path.join(_script_dir, "settings.json")
+    _settings_path = resolve_settings_path(args.settings)
     controller = FanController(_settings_path)
 
     # Configure logging based on the loaded settings
     _gs = controller.settings["global_settings"]
+    if not _gs.log_directory:
+        _gs.log_directory = os.path.dirname(_settings_path)
     if not _gs.logging:
         # Logging disabled → total silence, early logs dropped
         setup_logging(_gs.log_directory, logging_enabled=False)
@@ -278,6 +279,7 @@ def main() -> None:
     atexit.register(cleanup)
 
     loop_ready = threading.Event()
+    controller_failed = threading.Event()
 
     def run_asyncio() -> None:
         # Signal that the event loop runs and is ready to accept work
@@ -287,7 +289,9 @@ def main() -> None:
                 _run_until_shutdown(controller.run(), shutdown_event)
             )
         except Exception as exc:
-            # Fix #22: log the full traceback
+            controller_failed.set()
+            if sys.stderr is not None:
+                print("Vezérlési hiba, a program leáll.", file=sys.stderr)
             logger.error(f"AsyncioThread hiba: {exc}", exc_info=True)
         finally:
             loop_ready.set()  # On an error exit, never block forever
@@ -333,7 +337,7 @@ def main() -> None:
         except Exception as exc:
             logger.debug(f"shutdown_event.set hiba: {exc}")
         # Long enough for the bounded shutdown fan sequence
-        # (FanController.SHUTDOWN_FAN_TIMEOUT) to send LEVEL:0 / ROLLER:0
+        # (FanController.SHUTDOWN_FAN_TIMEOUT) to send ROLLER:0 / LEVEL:0
         # and disconnect. With the previous 3 s the thread was regularly
         # abandoned mid-sequence – as a daemon it died with the process,
         # leaving the fan running at its last level.
@@ -365,16 +369,28 @@ def main() -> None:
                 sys.stderr.write(message + "\n")
 
         qInstallMessageHandler(_qt_message_filter)
-        app = QApplication(sys.argv)
+        app = QApplication([sys.argv[0], *qt_args])
         app.aboutToQuit.connect(_urgent_shutdown)
         qInstallMessageHandler(None)  # type: ignore[arg-type]  # restore the default handler
         hud = HUDWindow(controller, app)
         hud_ref[0] = hud
+        # The worker may already have failed before the HUD was created.
+        from PySide6.QtCore import QTimer
+        failure_timer = QTimer(hud)
+
+        def check_controller() -> None:
+            if controller_failed.is_set():
+                failure_timer.stop()
+                hud.close()
+
+        failure_timer.timeout.connect(check_controller)
+        failure_timer.start(250)
         try:
             hud.run()
         except KeyboardInterrupt:
             user_logger.info("\nLeállítás (Ctrl+C)...")
         finally:
+            failure_timer.stop()
             # If the HUD has not begun closing yet, start the shutdown sound
             if not getattr(hud, "_closing", False):
                 hud.close()  # closeEvent phase 1: sound starts, event.ignore()
@@ -402,3 +418,10 @@ def main() -> None:
             user_logger.info("\nLeállítás (Ctrl+C)...")
         finally:
             _finish_shutdown()
+
+    if controller_failed.is_set():
+        if _PYSIDE6_AVAILABLE:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, "Smart Fan Controller",
+                                 "Vezérlési hiba miatt a program leállt. Ellenőrizd a ventilátort!")
+        raise SystemExit(1)

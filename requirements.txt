@@ -4,10 +4,8 @@
 # Telepítés:   pip install -r requirements.txt
 # Alternatíva: pip install -e ".[all]"   (a pyproject.toml extras-ai)
 #
-# Megjegyzés: runtime-ban minden alábbi könyvtár opcionális – a program a
-# rendelkezésre álló könyvtárak alapján automatikusan engedélyezi/letiltja az
-# adott funkciót (adatforrás, HUD, auto-launch). Ez a fájl a TELJES
-# funkcionalitáshoz telepíti mindet. Az npcap NEM szükséges a programhoz.
+# Az alapcsomaghoz bleak és requests kell. Ez a fájl az ANT+, a HUD
+# és Windows alatt az automatikus indítás függőségeit is telepíti.
 
 # --- BLE kommunikáció: ventilátor kimenet + BLE power/HR szenzorok ---
 #     (smart_fan_controller.handlers._ble)
