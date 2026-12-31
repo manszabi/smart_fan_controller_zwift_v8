@@ -137,6 +137,24 @@ def test_sensor_rows_follow_source_selection(hud):
 # ─────────────────────────────── BLE fan állapotok ───────────────────────────
 
 
+@pytest.mark.parametrize("src", [DataSource.BLE, DataSource.ANTPLUS])
+def test_sensor_dropout_and_return_are_audible(hud, monkeypatch, src):
+    """A BLE-szenzor kiesését ugyanúgy hang jelzi, mint az ANT+-ét."""
+    win, ctrl = hud
+    ctrl.settings["datasource"].power_source = src
+    ctrl.settings["datasource"].hr_source = None
+    handler = (
+        ctrl._ble_sensor_handler if src == DataSource.BLE else ctrl._antplus_handler
+    )
+    played: list[str] = []
+    monkeypatch.setattr(win._sound, "play", played.append)
+    for age in (0, 0, 60, 60, 0):
+        handler.power_lastdata = time.monotonic() - age
+        win._update()
+    assert not win._update_error_seen
+    assert played == ["sensor_dropout", "sensor_reconnect"]
+
+
 def test_ble_fan_states(hud):
     win, ctrl = hud
 
@@ -434,6 +452,9 @@ def test_sound_manager_loads_all_stock_sounds(app):
         assert set(mgr._effects) == set(LCARSSoundManager.SOUND_NAMES)
         # Az időtartam a WAV fejlécből jön – a shutdown hangnak ~0.83 s
         assert mgr.sound_duration_ms("hud_shutdown") == pytest.approx(830, abs=20)
+        # Kikapcsolt hangnál a bezárás ne várjon a meg sem szólaló hangra
+        mgr.set_enabled(False)
+        assert mgr.sound_duration_ms("hud_shutdown") == 0
     finally:
         mgr.cleanup()
 
@@ -535,6 +556,35 @@ def test_grace_period_close_still_works_when_supported(hud, monkeypatch):
     )
     win._check_zwift_process()
     assert invoked == ["close"]
+
+
+def test_zwift_watch_does_not_close_on_a_guess(hud, monkeypatch):
+    """Csak a biztosan kilépett Zwift zárja be a programot.
+
+    Az olvashatatlan folyamatlista ("nem tudom") edzés közben bezárta, a
+    hosszabb Zwift-frissítés pedig az automatikus indítás alatt.
+    """
+    win, ctrl = hud
+    win._zwift_watch_supported = True
+    invoked: list[str] = []
+    monkeypatch.setattr(
+        "smart_fan_controller.ui.window.QMetaObject.invokeMethod",
+        lambda obj, name, conn: invoked.append(name),
+    )
+
+    def check(running, launching=False):
+        ctrl.is_process_running = lambda _name: running
+        ctrl.zwift_launching = launching
+        win._check_zwift_process()
+        return list(invoked)
+
+    win._zwift_grace_start = time.monotonic() - 10_000
+    assert check(None) == []
+    assert check(False, launching=True) == []
+    assert check(False) == []          # a türelmi idő az indítás végétől számít
+    assert check(True) == []
+    assert check(None) == []
+    assert check(False) == ["close"]   # valódi kilépés
 
 
 # ─────────────────────────── hang: opcionális modul ───────────────────────────

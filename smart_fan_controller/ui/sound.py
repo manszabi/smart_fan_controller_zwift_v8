@@ -134,8 +134,10 @@ class LCARSSoundManager:
         return self._volume
 
     def sound_duration_ms(self, name: str) -> int:
-        """Duration of an effect in milliseconds (0 when not loaded)."""
-        return self._durations_ms.get(name, 0) if name in self._effects else 0
+        """How long play() sounds, in milliseconds (0 when it stays silent)."""
+        if not self._enabled or name not in self._effects:
+            return 0
+        return self._durations_ms.get(name, 0)
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable all sound effects."""

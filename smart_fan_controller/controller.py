@@ -14,7 +14,9 @@ import platform as _platform
 import subprocess
 import sys
 import threading
-from typing import Any
+import time
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from smart_fan_controller.config import (
     BleConfig,
@@ -49,6 +51,7 @@ from smart_fan_controller.handlers import (
     send_zone,
 )
 from smart_fan_controller.credstore import read_password
+from smart_fan_controller.exitcodes import EXIT_NETWORK, EXIT_ZWIFT_GONE
 from smart_fan_controller.procjob import kill_with_parent
 from smart_fan_controller.procwatch import process_running
 from smart_fan_controller.processors import (
@@ -62,6 +65,25 @@ from smart_fan_controller.processors import (
 from smart_fan_controller import __version__  # single source of the version
 
 __all__ = ["FanController"]
+
+_T = TypeVar("_T")
+
+
+def _helper_env() -> dict[str, str]:
+    """Environment of the helper process, with this package importable.
+
+    ``python -m`` finds a source checkout only from its own directory, while
+    the main script runs from anywhere: started by a shortcut or a scheduled
+    task with another working directory, the helper died with "No module
+    named 'smart_fan_controller'" and no Zwift data ever arrived.
+    """
+    env = dict(os.environ)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.isfile(os.path.join(root, "pyproject.toml")):
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, (root, env.get("PYTHONPATH")))
+        )
+    return env
 
 
 class FanController:
@@ -124,6 +146,8 @@ class FanController:
         # executor threads are NOT daemon threads, exit would wait for them
         # – the wait(...) calls break immediately on this event.
         self._shutdown_evt = threading.Event()
+        # True while _ensure_zwift_running() is still at work
+        self._zwift_launching = False
 
     @property
     def state(self) -> ControllerState | None:
@@ -139,6 +163,15 @@ class FanController:
     def cooldown_ctrl(self) -> CooldownController | None:
         """Cooldown controller (None before run() has started)."""
         return self._cooldown_ctrl
+
+    @property
+    def zwift_launching(self) -> bool:
+        """True while the auto-launch is still waiting for Zwift to start.
+
+        A Zwift update can take longer than the HUD's grace period – the
+        HUD must not close the program in the meantime.
+        """
+        return self._zwift_launching
 
     # ────────── MANUAL MODE (HUD context menu) ──────────
 
@@ -230,7 +263,7 @@ class FanController:
         )
 
     @staticmethod
-    def is_process_running(process_name: str) -> bool:
+    def is_process_running(process_name: str) -> bool | None:
         """Check whether a Windows process with the given name is running.
 
         Backed by :func:`smart_fan_controller.procwatch.process_running`, which
@@ -239,10 +272,10 @@ class FanController:
         required either way.
 
         An unreadable process list (non-Windows platform, both back ends
-        failing) answers False – the HUD's Zwift watch is gated on
-        Windows separately, so "unknown" must not read as "running".
+        failing) answers None. The launch logic here takes it for "not
+        running"; the HUD must not, it would close the program mid-ride.
         """
-        return process_running(process_name) is True
+        return process_running(process_name)
 
     @staticmethod
     def _find_zwift_launcher() -> str | None:
@@ -320,6 +353,29 @@ class FanController:
                 return path
 
         return None
+
+    def _retry_until(self, action: Callable[[], _T], timeout: float) -> _T:
+        """Repeat *action* every second until it succeeds.
+
+        Gives up (re-raising the last error) after ``timeout`` seconds or on
+        shutdown. pywinauto's own waits cannot be interrupted: the process
+        stayed alive for up to half a minute after closing the program.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return action()
+            except Exception:
+                if time.monotonic() >= deadline or self._shutdown_evt.wait(1.0):
+                    raise
+
+    async def _auto_launch_zwift(self) -> None:
+        """Run _ensure_zwift_running() on a worker thread, tracking its state."""
+        self._zwift_launching = True
+        try:
+            await asyncio.to_thread(self._ensure_zwift_running)
+        finally:
+            self._zwift_launching = False
 
     def _ensure_zwift_running(self) -> None:
         """Ensure that the Zwift application is running.
@@ -432,8 +488,11 @@ class FanController:
                     f"⏳ Zwift Launcher ablak keresése "
                     f"(próba {attempt}/{max_attempts})..."
                 )
-                app = WinAutoApp(backend="uia").connect(  # type: ignore[reportOptionalCall]
-                    title="Zwift Launcher", timeout=30
+                app = self._retry_until(
+                    lambda: WinAutoApp(backend="uia").connect(  # type: ignore[reportOptionalCall]
+                        title="Zwift Launcher"
+                    ),
+                    timeout=attempt_interval,
                 )
                 window = app.top_window()  # type: ignore[reportOptionalCall]
                 logger.info("Zwift Launcher ablak megtalálva.")
@@ -458,7 +517,10 @@ class FanController:
                 button = window.child_window(  # type: ignore[reportOptionalCall]
                     title_re="LET.S GO", control_type="Button"
                 )
-                button.wait("visible", timeout=attempt_interval)  # type: ignore[reportOptionalCall]
+                self._retry_until(
+                    lambda: button.wait("visible", timeout=1),  # type: ignore[reportOptionalCall]
+                    timeout=attempt_interval,
+                )
                 if self._shutdown_evt.is_set():
                     return  # closing: do not start Zwift anymore
                 logger.info("'Let's Go' gomb megtalálva, kattintás...")
@@ -467,6 +529,8 @@ class FanController:
                 break
 
             except Exception as exc:
+                if self._shutdown_evt.is_set():
+                    return  # closing: the wait was cut short
                 # Debug: list the titles of every visible window
                 try:
                     from pywinauto import Desktop  # type: ignore[import-untyped]
@@ -535,6 +599,10 @@ class FanController:
         zwift_cfg = self.settings.get("zwift_api")
         separate_window = getattr(zwift_cfg, "separate_window", True)
 
+        popen_kwargs: dict[str, Any] = dict(
+            stdin=subprocess.DEVNULL,
+        )
+
         try:
             if getattr(sys, "frozen", False):
                 exe_dir = os.path.dirname(os.path.abspath(sys.executable))
@@ -543,6 +611,7 @@ class FanController:
                 # -m module run: independent of the script path (the package
                 # is importable), instead of the thin shim (zwift_api_polling.py).
                 cmd = [sys.executable, "-m", "smart_fan_controller.zwift_api", *settings_arg]
+                popen_kwargs["env"] = _helper_env()
 
             if _platform.system() == "Windows" and separate_window:
                 startupinfo = subprocess.STARTUPINFO()
@@ -554,9 +623,6 @@ class FanController:
                 startupinfo = None
                 creation_flags = 0
 
-            popen_kwargs: dict[str, Any] = dict(
-                stdin=subprocess.DEVNULL,
-            )
             if startupinfo is not None:
                 popen_kwargs["startupinfo"] = startupinfo
                 popen_kwargs["creationflags"] = creation_flags
@@ -577,23 +643,31 @@ class FanController:
             logger.error(f"Váratlan hiba {script_name} indításakor: {exc}")
 
     async def _supervise_zwift_subprocess(self, script_name: str) -> None:
-        """Restart the polling process when Zwift is running again.
+        """Restart the polling process when it can deliver data again.
 
-        The process exits with 0 when ZwiftApp.exe quits or does not start
-        within its grace period. Nothing restarted it, so a Zwift started
-        later never delivered data. Any other exit code (bad credentials,
+        Two exit codes are worth a restart: EXIT_ZWIFT_GONE (ZwiftApp.exe
+        quit, or did not start within the grace period) once Zwift is
+        running, and EXIT_NETWORK (the login gave up on a network or server
+        error – without a restart a five-minute outage at startup meant no
+        Zwift data for the whole ride). Any other one (bad credentials,
         window closed by the user) would only repeat – left alone.
         """
         while True:
             await asyncio.sleep(self.ZWIFT_SUPERVISE_INTERVAL)
             proc = self._zwift_proc
-            if proc is None or proc.poll() != 0:
-                continue
-            if not self.is_process_running("ZwiftApp.exe"):
+            code = proc.poll() if proc is not None else None
+            if code == EXIT_ZWIFT_GONE:
+                # On a thread: the tasklist fallback may block for seconds
+                if not await asyncio.to_thread(self.is_process_running, "ZwiftApp.exe"):
+                    continue
+                reason = "a ZwiftApp.exe újra fut"
+            elif code == EXIT_NETWORK:
+                reason = "hálózati hiba miatt állt le"
+            else:
                 continue
             if self._shutdown_evt.is_set():
                 return
-            logger.info("ZwiftApp.exe újra fut – %s újraindítása", script_name)
+            logger.info("%s újraindítása (%s)", script_name, reason)
             self._start_zwift_subprocess(script_name)
             # stop() (Qt thread) may have run meanwhile, missing the new process
             started = self._zwift_proc
@@ -728,10 +802,7 @@ class FanController:
         # beside everything else; its blocking waits break on _shutdown_evt.
         self._tasks.append(
             group.create_task(
-                _guarded_task(
-                    asyncio.to_thread(self._ensure_zwift_running),
-                    "ZwiftAutoLaunch",
-                ),
+                _guarded_task(self._auto_launch_zwift(), "ZwiftAutoLaunch"),
                 name="ZwiftAutoLaunch",
             )
         )

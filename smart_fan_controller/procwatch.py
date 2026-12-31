@@ -157,8 +157,7 @@ def process_running(process_name: str) -> bool | None:
         True when the process is running, False when it is not, and None
         when the process list could not be read (non-Windows platform, or
         both back ends failed). The callers decide what "unknown" means
-        for them – the HUD treats it as "not running", the Zwift poller as
-        "do not exit".
+        for them – neither the HUD nor the Zwift poller exits on it.
     """
     global _reader, _reader_disabled
 

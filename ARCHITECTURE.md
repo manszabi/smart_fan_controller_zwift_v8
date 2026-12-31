@@ -203,7 +203,7 @@ Az `asyncio.TaskGroup` felügyeli a vezérlő feladatait. A BLE- és UDP-kezelő
 |------|-----|
 | `zwift_fan_controller.py` | Fo belepo (vekony): az `smart_fan_controller` csomag `app.main()`-jet hivja |
 | `zwift_api_polling.py` | Vekony belepo a Zwift API polling segedprocesszhez (logika: `smart_fan_controller/zwift_api/`) |
-| `tests/` | Tesztkeszlet (400 teszt): `test_core.py` (domain/config/logging/BLE), `test_pipeline.py` (async adatsik, UDP fogado, protobuf dekoder) |
+| `tests/` | Tesztkeszlet, a fajlok leirasa: `DEVELOPMENT.md` |
 | `settings.json` | Felhasznaloi konfiguracio (automatikusan letrejon alapertelmezettekkel) |
 | `settings.example.json` / `.jsonc` | Konfiguracios sablonok |
 | `CONFIGURATION.md` | Beallitasok dokumentacioja |
@@ -224,6 +224,7 @@ smart_fan_controller/
 ├── procjob.py           # kill_with_parent: alfolyamat a foprogrammal egyutt all le (Job Object) – leaf modul
 ├── credstore.py         # Zwift jelszo a Windows Hitelesitoadat-kezeloben – leaf modul
 ├── earlylog.py          # EarlyLogBuffer: korlatozott korai log-puffer – leaf modul
+├── exitcodes.py         # A Zwift segedprocessz kilepesi kodjai – leaf modul
 │
 ├── config/
 │   ├── paths.py         # Kozos utvonal a vezerlo es a Zwift-seged szamara
@@ -274,7 +275,7 @@ smart_fan_controller/
   hivja, es nehany szimbolumot re-exportal a tesztek/visszafelekompatibilitas miatt.
 - **Tiszta mag**: a `core/` csomag PySide6- es BLE-fuggetlen, igy a domain-logika
   (zonazas, atlagolas, cooldown) izolaltan, fuggosegek nelkul unit-tesztelheto.
-- **Gyokerszintu leaf modulok** (`procwatch.py`, `credstore.py`, `earlylog.py`): olyan
+- **Gyokerszintu leaf modulok** (`procwatch.py`, `credstore.py`, `earlylog.py`, `exitcodes.py`): olyan
   segedeszkozok, amiket a fo app ES a `zwift_api` alfolyamat is hasznal.
   Szandekosan NEM a `core/` alatt vannak: egyreszt egyik sem tiszta
   domain-logika (folyamatlista-olvasas, illetve logging-infrastruktura),
@@ -290,6 +291,7 @@ smart_fan_controller/
   blokkolo halozati hivasok es egy esetleges osszeomlas nem zavarja a HUD-ot, a
   bejelentkezes pedig kulon ablakban lathato. A subprocess a kozos `settings.json`
   `zwift_api` szekciojabol olvas (a fo app a `--settings` kapcsoloval inditja).
+  Ha leall, a fo app a kilepesi kodjabol (`exitcodes.py`) donti el, hogy ujrainditja-e.
 - **Egyseges queue minta**: minden bemeneti forras (ANT+, BLE, Zwift UDP) ugyanabba
   a `raw_power_queue` / `raw_hr_queue`-ba ir; a feldolgozok forrasfuggetlenek.
 - **Feldolgozo task-ok egy helyen**: a `processors/processors.py` tartalmazza a 4

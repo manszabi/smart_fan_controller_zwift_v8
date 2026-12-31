@@ -76,6 +76,8 @@ if exist "dist\SmartFanController\settings.json" (
 ) else if exist "settings.json" (
     copy /y settings.json "dist\SmartFanController\settings.json" >nul
     echo [OK] settings.json masolva
+    echo [FIGYELEM] A sajat PIN-kodod es Zwift jelszavad is benne lehet.
+    echo            Ha a mappat masnak adod, elotte torold belole a settings.json-t.
 ) else (
     copy /y settings.example.json "dist\SmartFanController\settings.json" >nul
     echo [OK] settings.example.json masolva settings.json neven

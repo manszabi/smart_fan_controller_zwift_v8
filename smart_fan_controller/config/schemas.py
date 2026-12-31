@@ -92,10 +92,10 @@ class PowerZonesConfig:
             )
             self.min_watt = 0
 
-        # --- max_watt range check: 0–1000 ---
-        if self.max_watt < 0 or self.max_watt > 1000:
+        # --- max_watt range check: 0–3000 (a sprint may well top 1000 W) ---
+        if self.max_watt < 0 or self.max_watt > 3000:
             user_logger.warning(
-                f"⚠ Érvénytelen 'max_watt' érték: {self.max_watt} (0–1000 közötti kell). "
+                f"⚠ Érvénytelen 'max_watt' érték: {self.max_watt} (0–3000 közötti kell). "
                 f"Javítva: 1000-re."
             )
             self.max_watt = 1000
@@ -151,7 +151,7 @@ class PowerZonesConfig:
         kwargs: dict[str, Any] = dataclasses.asdict(cls())
         _from_dict_int(raw, kwargs, "ftp", 0, 1000)
         _from_dict_int(raw, kwargs, "min_watt", 0, 1000)
-        _from_dict_int(raw, kwargs, "max_watt", 0, 1000)
+        _from_dict_int(raw, kwargs, "max_watt", 0, 3000)
         _from_dict_int(raw, kwargs, "z1_max_percent", 1, 100)
         _from_dict_int(raw, kwargs, "z2_max_percent", 1, 100)
         _from_dict_bool(raw, kwargs, "zero_power_immediate")

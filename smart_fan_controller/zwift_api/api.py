@@ -23,7 +23,16 @@ TOKEN_REFRESH_BUFFER = 30  # seconds
 
 
 class RateLimitError(Exception):
-    """Raised when the Zwift API returns HTTP 429."""
+    """Raised when the Zwift API returns HTTP 429.
+
+    ``retry_after`` holds the seconds the server asked for, None without a
+    usable Retry-After header.
+    """
+
+    def __init__(self, resp: requests.Response) -> None:
+        super().__init__("Rate limited (429)")
+        value = resp.headers.get("Retry-After", "")
+        self.retry_after = float(value) if value.isdecimal() else None
 
 
 class AuthExpiredError(Exception):
@@ -162,7 +171,7 @@ class ZwiftAPIClient:
         if resp.status_code == 406:
             return None  # relay endpoint does not support the requested format
         if resp.status_code == 429:
-            raise RateLimitError("Rate limited (429)")
+            raise RateLimitError(resp)
         if resp.status_code == 401:
             raise AuthExpiredError("Access token rejected (401)")
         resp.raise_for_status()
@@ -206,7 +215,7 @@ class ZwiftAPIClient:
         if resp.status_code in (404, 204):
             return self._get_world_from_profile(rider_id)
         if resp.status_code == 429:
-            raise RateLimitError("Rate limited (429)")
+            raise RateLimitError(resp)
         if resp.status_code == 401:
             raise AuthExpiredError("Access token rejected (401)")
         resp.raise_for_status()
@@ -243,7 +252,7 @@ class ZwiftAPIClient:
         try:
             resp = self._session.get(url, headers=self._json_headers(), timeout=10)
             if resp.status_code == 429:
-                raise RateLimitError("Rate limited (429)")
+                raise RateLimitError(resp)
             if resp.status_code == 401:
                 raise AuthExpiredError("Access token rejected (401)")
             if resp.status_code != 200:

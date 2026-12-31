@@ -153,6 +153,7 @@ class HUDWindow(QWidget):
         self._sound.set_volume(hud_cfg.sound_volume)
         self._prev_zone: int | None = None
         self._prev_ble_status: str | None = None
+        self._prev_ble_sens_status: str | None = None
         self._prev_ant_status: str | None = None
         self._prev_zwift_status: str | None = None
         self._prev_last_sent_time: float = 0.0
@@ -161,11 +162,7 @@ class HUDWindow(QWidget):
 
         # ───────── ZWIFT PROCESS MONITOR ─────────
         # The watch only works where the process list is actually
-        # readable. FanController.is_process_running() is Windows-only and
-        # answers False everywhere else – taken at face value that meant
-        # "Zwift is not running", so on Linux/macOS the grace period
-        # expired and the HUD shut the whole application down after five
-        # minutes. Off-Windows the feature is simply disabled.
+        # readable, i.e. on Windows – elsewhere the feature is disabled.
         self._zwift_watch_supported = _platform.system() == "Windows"
         self._zwift_seen = False           # True once we saw it running
         self._zwift_check_counter = 0
@@ -1140,10 +1137,17 @@ class HUDWindow(QWidget):
                 if ble is None:
                     self._update_label(self._lbl_ble_sens, "STANDBY", self.LCARS_GOLD)
                 else:
-                    self._update_sensor_row(
+                    alive = self._update_sensor_row(
                         self._lbl_ble_sens, ble, power_ble, hr_ble,
                         flash_white, now, timeouts,
                     )
+                    # The same sounds as for the ANT+ sensors below
+                    ble_sens_status = "OK" if alive else "FAIL"
+                    if self._prev_ble_sens_status not in (None, ble_sens_status):
+                        self._sound.play(
+                            "sensor_reconnect" if alive else "sensor_dropout"
+                        )
+                    self._prev_ble_sens_status = ble_sens_status
 
             # ANT+
             power_ant = ds.power_source == DataSource.ANTPLUS
@@ -1282,7 +1286,10 @@ class HUDWindow(QWidget):
         try:
             running = self._ctrl.is_process_running("ZwiftApp.exe")
             should_close = False
-            if running:
+            if running is None:
+                # Unknown is not "exited": never close mid-ride on a guess
+                logger.debug("A folyamatlista most nem olvasható")
+            elif running:
                 if not self._zwift_seen:
                     self._zwift_seen = True
                     logger.info("ZwiftApp.exe észlelve / detected.")
@@ -1290,6 +1297,10 @@ class HUDWindow(QWidget):
                 # Zwift was running before but is gone now → close the HUD
                 logger.info("ZwiftApp.exe kilépett, HUD leállítása...")
                 should_close = True
+            elif getattr(self._ctrl, "zwift_launching", False):
+                # The auto-launch is still working on it (a Zwift update
+                # may take longer than the grace period) – count from its end
+                self._zwift_grace_start = time.monotonic()
             elif time.monotonic() - self._zwift_grace_start >= self._ZWIFT_GRACE_PERIOD:
                 # Grace period expired, Zwift never launched → exit
                 logger.info(

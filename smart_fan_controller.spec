@@ -121,12 +121,14 @@ zwift_a = Analysis(
         'smart_fan_controller.config.loader',
         # Gyökérszintű leaf modulok: a runtime.py innen veszi a ZwiftApp.exe
         # figyeléshez a folyamat-ellenőrzést (Toolhelp32, tasklist
-        # tartalékkal), a logsetup.py pedig a korlátozott korai log-puffert.
+        # tartalékkal), a logsetup.py a korlátozott korai log-puffert, a
+        # __main__.py pedig a kilépési kódokat.
         # Egyik sem a core csomagban van, így az alfolyamat nem húzza be a
         # teljes domain-réteget (zónák, átlagolás, cooldown, …).
         'smart_fan_controller.procwatch',
         'smart_fan_controller.credstore',
         'smart_fan_controller.earlylog',
+        'smart_fan_controller.exitcodes',
     ],
     hookspath=[],
     hooksconfig={},

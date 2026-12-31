@@ -129,7 +129,7 @@ _Példa:_ `buffer_seconds=3`, `buffer_rate_hz=2` → max `6`; ha `minimum_sample
 |------|-------|-----------|-----------------|--------|
 | `ftp` | int | 0–1000 | 200 | Funkcionális küszöbteljesítmény (watt). |
 | `min_watt` | int | 0–1000 | 0 | Minimális érvényes watt. |
-| `max_watt` | int | 0–1000 | 1000 | Maximális érvényes watt. |
+| `max_watt` | int | 0–3000 | 1000 | Maximális érvényes watt. Az ennél nagyobb mérés hibásnak számít és kimarad. Ha 1000 W felett sprintelsz, emeld meg, például 2000-re. |
 | `z1_max_percent` | int | 1–100 | 60 | Z1 felső határ az FTP %-ában. |
 | `z2_max_percent` | int | 1–100 | 89 | Z2 felső határ az FTP %-ában. |
 | `zero_power_immediate` | bool | – | false | Ha true, 0W → azonnali LEVEL:0 (cooldown nélkül). Csak `power_only` és `higher_wins` módban hat (lásd lent). |
@@ -208,7 +208,7 @@ Az ESP32 BLE vezérlőhöz való csatlakozás beállításai. A program `LEVEL:N
 
 > **Megjegyzés:** ezt a szekciót korábban `ble` néven hívták. A régi `ble` kulcsot a program még elfogadja (deprecation figyelmeztetéssel), de érdemes átnevezni `ble_fan`-ra.
 
-> A mellékelt `FanController_OTA_debug.ino` (XIAO ESP32-C3/C6, 7.21.0) a vezérléshez és az OTA-hoz is PIN-t kér. Cseréld a nyilvános gyári értéket egyedire. Beállított PIN mellett kizárólag az `AUTH_OK` nyitja meg a vezérlést. `AUTH_LOCKED` esetén a program legalább 60 másodpercet vár, `AUTH_FAIL` után javítsd a PIN-t és indítsd újra a programot.
+> A mellékelt `FanController_OTA_debug.ino` (XIAO ESP32-C3/C6, 7.22.0) a vezérléshez és az OTA-hoz is PIN-t kér. Cseréld a nyilvános gyári értéket egyedire. Beállított PIN mellett kizárólag az `AUTH_OK` nyitja meg a vezérlést. `AUTH_LOCKED` esetén a program legalább 60 másodpercet vár, `AUTH_FAIL` után javítsd a PIN-t és indítsd újra a programot.
 
 
 | Mező | Típus | Tartomány | Alapértelmezett | Leírás |
@@ -217,11 +217,11 @@ Az ESP32 BLE vezérlőhöz való csatlakozás beállításai. A program `LEVEL:N
 | `scan_timeout` | int | 1–60 | 10 | BLE keresés timeout (mp). |
 | `connection_timeout` | int | 1–60 | 15 | Csatlakozási timeout (mp). |
 | `reconnect_interval` | int | 1–60 | 5 | Újracsatlakozás várakozási ideje (mp). |
-| `max_retries` | int | 1–100 | 10 | Max újrapróbálkozás, utána 30s cooldown. |
+| `max_retries` | int | 1–100 | 10 | Max újrapróbálkozás, utána 30s cooldown, majd új keresés. |
 | `command_timeout` | int | 1–30 | 3 | GATT write timeout (mp). |
 | `service_uuid` | string | – | `0000ffe0-...` | BLE service UUID. |
 | `characteristic_uuid` | string | – | `0000ffe1-...` | BLE characteristic UUID. |
-| `pin_code` | int/string/null | – | `"123456"` | Alkalmazás szintű PIN. `null` csak PIN nélküli eszköznél használható. |
+| `pin_code` | int/string/null | – | `"123456"` | Alkalmazás szintű PIN. `null` csak PIN nélküli eszköznél használható. Ha a vezérlő mégis PIN-t kér, a program bontja a kapcsolatot, és a HUD „PIN FAIL”-t mutat. |
 
 **Auto-discovery:** ha `device_name` `null`, üres, `"null"` vagy `"none"` (kis-nagybetű érzéketlen), a program automatikusan megkeresi a `service_uuid`-t hirdető eszközt. A talált eszközök a `ble_devices.log` fájlba kerülnek.
 
@@ -333,6 +333,17 @@ Ha `power_source` vagy `hr_source` értéke `"zwiftudp"`, a program automatikusa
 
 Ha a segédprocessz nem küld adatot, a szokásos dropout logika lép életbe (a kijelzés „– – –”, a ventilátor 30 percig marad az utolsó fokozaton, utána leáll).
 
+**Ha a segédprocessz leáll**, a program a kilépési kódjából (`smart_fan_controller/exitcodes.py`) dönt:
+
+| Kód | Ok | Mi történik |
+|-----|----|-------------|
+| 0 | A Zwift kilépett vagy 5 percen belül nem indult el | Újraindul, amint a Zwift fut |
+| 75 | A bejelentkezés hálózati vagy szerverhiba miatt kb. 4,5 percig nem sikerült | Azonnal újraindul |
+| 1 | Hibás vagy hiányzó bejelentkezési adat, használhatatlan válasz | Leállva marad. Javítsd a beállítást, és indítsd újra a programot |
+| 130 | Ctrl+C a segédprocessz ablakában | Leállva marad |
+
+**Túl sűrű lekérdezésnél (429)** a segédprocessz 5, 10, 20, 40, majd 60 másodpercet vár. Ha a szerver a `Retry-After` fejlécben ennél többet kér, azt tartja be, legfeljebb 120 másodpercig.
+
 #### Zwift API polling beállításai (`zwift_api` szekció)
 
 A segédprocessz a fő `settings.json` **`zwift_api`** szekciójából olvas (nincs külön beállításfájl). A fő app a `settings.json` útvonalát adja át neki (`--settings`):
@@ -396,6 +407,10 @@ Mind az ANT+, mind a BLE oldalon automatikus reconnect logika működik:
 3. Újrapróbálkozás (max `max_retries` alkalommal)
 4. Ha elérte a max-ot: 30 másodperc cooldown, majd újrakezdés
 
+A BLE-ventilátort a program a 4. lépés után újra megkeresi. Addig a legutóbb megtalált eszközt hívja, ez gyorsabb a keresésnél.
+
+A 0 bpm-et küldő pulzusmérő (elcsúszott vagy száraz pánt) kiesésnek számít, minden adatforrásnál.
+
 ---
 
 ## HUD beállítások (`hud`)
@@ -455,7 +470,7 @@ A hangerő és ki/bekapcsolás a jobb egérgombos menüből is elérhető, és a
 
 ### ZwiftApp.exe figyelés
 
-Ha `close_at_zwiftapp_exe` értéke `true`, a program ~10 másodpercenként ellenőrzi, hogy a `ZwiftApp.exe` fut-e. Ha a Zwift futott és kilép, a program automatikusan leáll (tricorder becsukás hanggal). Ha a Zwift az indítástól számított 5 percen belül el sem indul, a program szintén kilép.
+Ha `close_at_zwiftapp_exe` értéke `true`, a program ~10 másodpercenként ellenőrzi, hogy a `ZwiftApp.exe` fut-e. Ha a Zwift futott és kilép, a program automatikusan leáll (tricorder becsukás hanggal). Ha a Zwift az indítástól számított 5 percen belül el sem indul, a program szintén kilép. Amíg az automatikus indítás a Zwiftre vár (például frissítés közben), az 5 perc nem telik. Ha a folyamatlista éppen nem olvasható, a program nyitva marad.
 
 > **Csak Windows.** A folyamatlista a Windows API-jával (tartalékként a `tasklist` paranccsal) olvasható, ezért a figyelés más rendszeren automatikusan kikapcsol (a beállítás értékétől függetlenül), és a log egy info-sorral jelzi ezt. Nélküle Linuxon/macOS-en a „Zwift nem fut" válasz miatt a program 5 perc után magától leállt volna.
 

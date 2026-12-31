@@ -22,8 +22,10 @@ BROADCAST_PORT = 7878
 # Same as the zwift_api.poll_interval schema default (ZwiftApiConfig)
 DEFAULT_POLL_INTERVAL = 3.0  # seconds
 
-# Back-off for rate-limit (429) responses
+# Back-off for rate-limit (429) responses, doubled while they keep coming
 RATE_LIMIT_BACKOFF = 5.0  # seconds
+RATE_LIMIT_BACKOFF_MAX = 60.0  # seconds
+RETRY_AFTER_MAX = 120.0  # seconds – the longest wait the server may ask for
 
 
 class ZwiftDataStore:
@@ -134,6 +136,7 @@ def run_polling_loop(
     """Main polling loop: fetch player state → store → broadcast."""
     world_id: int | None = None
     consecutive_errors: int = 0
+    rate_limits: int = 0  # 429 answers in a row
     _ZWIFT_CHECK_INTERVAL = 10.0  # seconds between process checks
     _ZWIFT_GRACE_PERIOD = 300.0   # wait 5 minutes for Zwift to start
     _last_zwift_check: float = 0.0
@@ -182,12 +185,14 @@ def run_polling_loop(
             # Discover world if we don't have it yet
             if world_id is None:
                 world_id = client.get_active_world(rider_id)
+                rate_limits = 0
                 if world_id is None:
                     log.debug("Nem aktív a lovaglás / Rider not currently active")
                     _sleep_remainder(loop_start, poll_interval, stop_event)
                     continue
 
             state = client.get_player_state(world_id, rider_id)
+            rate_limits = 0
             if state is None:
                 log.debug(
                     f"Rider {rider_id} nem található ebben a világban / "
@@ -208,12 +213,14 @@ def run_polling_loop(
             broadcaster.log_console(data)
             consecutive_errors = 0
 
-        except RateLimitError:
+        except RateLimitError as exc:
+            rate_limits += 1
+            delay = _rate_limit_seconds(rate_limits, exc.retry_after)
             log.warning(
-                f"⚠️  Rate limit elérve, várakozás {RATE_LIMIT_BACKOFF}s / "
-                f"Rate limited, backing off {RATE_LIMIT_BACKOFF}s"
+                f"⚠️  Rate limit elérve, várakozás {delay:.0f}s / "
+                f"Rate limited, backing off {delay:.0f}s"
             )
-            stop_event.wait(RATE_LIMIT_BACKOFF)
+            stop_event.wait(delay)
             continue
 
         except AuthExpiredError:
@@ -259,6 +266,16 @@ def _sleep_remainder(loop_start: float, interval: float, stop_event: threading.E
     remaining = interval - elapsed
     if remaining > 0:
         stop_event.wait(remaining)
+
+
+def _rate_limit_seconds(count: int, retry_after: float | None) -> float:
+    """Wait after the ``count``-th 429 in a row: 5, 10, 20, 40, 60 s.
+
+    Asking again every few seconds only keeps the limit in force. A longer
+    Retry-After of the server is respected, up to RETRY_AFTER_MAX.
+    """
+    delay = min(RATE_LIMIT_BACKOFF_MAX, RATE_LIMIT_BACKOFF * 2.0 ** min(count - 1, 10))
+    return max(delay, min(RETRY_AFTER_MAX, retry_after or 0.0))
 
 
 def _backoff_seconds(consecutive_errors: int, cap: float = 30.0) -> float:

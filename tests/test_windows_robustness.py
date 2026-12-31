@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from smart_fan_controller import app
+from smart_fan_controller import app, controller, exitcodes
 from smart_fan_controller.config import load_settings
 from smart_fan_controller.config.loader import save_zwift_api_credentials
 from smart_fan_controller.config.schemas import DEFAULT_SETTINGS
@@ -146,6 +146,24 @@ class TestAntCoasting:
                 handler._on_power_broadcast([0x10] * 8)
         assert sent == [200] * 5
 
+    def test_zero_heart_rate_is_no_measurement(self, ant, monkeypatch):
+        """Az elcsúszott pánt 0-t küld: kiesésnek kell látszania, nem adatnak."""
+        handler, clock, _sent, _power = ant
+        beats: list[int] = []
+        handler._put_hr = beats.append
+
+        class FakeHeartRate:
+            heart_rate = 131
+
+        monkeypatch.setattr(_ant, "HeartRateData", FakeHeartRate, raising=False)
+        strap = FakeHeartRate()
+        handler._on_data(4, "heart_rate", strap)
+        last = clock.now
+        clock.now += 30
+        strap.heart_rate = 0
+        handler._on_data(4, "heart_rate", strap)
+        assert beats == [131] and handler.hr_lastdata == last
+
     def test_background_pages_do_not_count(self, ant):
         handler, clock, sent, data = ant
         handler._on_data(0x10, "standard_power", data)
@@ -200,9 +218,11 @@ class TestPollerStartupRetry:
 
 
 @pytest.mark.parametrize("exit_code,zwift_running,restarts", [
-    (0, True, True),       # Zwift kilépett, majd újraindult
-    (0, False, False),     # Zwift még nem fut
-    (1, True, False),      # hibás jelszó: csak ismétlődne
+    (exitcodes.EXIT_ZWIFT_GONE, True, True),      # Zwift kilépett, majd újraindult
+    (exitcodes.EXIT_ZWIFT_GONE, False, False),    # Zwift még nem fut
+    (exitcodes.EXIT_ERROR, True, False),          # hibás jelszó: csak ismétlődne
+    (exitcodes.EXIT_NETWORK, True, True),         # nem volt internet az induláskor
+    (exitcodes.EXIT_INTERRUPTED, True, False),    # a felhasználó állította le
     (None, True, False),   # még fut
 ])
 def test_poller_supervisor(tmp_path, monkeypatch, exit_code, zwift_running, restarts):
@@ -225,6 +245,155 @@ def test_poller_supervisor(tmp_path, monkeypatch, exit_code, zwift_running, rest
 
     asyncio.run(scenario())
     assert started == (["zwift_api_polling"] if restarts else [])
+
+
+def test_helper_finds_the_package_from_any_directory(tmp_path, monkeypatch):
+    """Parancsikonról, más munkakönyvtárból indítva is van Zwift-adat."""
+    seen: dict = {}
+
+    def popen(cmd, **kwargs):
+        seen.update(kwargs, cmd=cmd)
+        return SimpleNamespace(pid=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.subprocess, "Popen", popen)
+        patch.setattr(controller, "kill_with_parent", lambda _proc: None)
+        FanController(str(tmp_path / "settings.json"))._start_zwift_subprocess("x")
+    assert seen["cmd"][1:3] == ["-m", "smart_fan_controller.zwift_api"]
+    # -S: a fejlesztői telepítés (pip install -e) se segíthessen
+    child = subprocess.run(
+        [sys.executable, "-S", "-c", "import smart_fan_controller.exitcodes"],
+        cwd=tmp_path, env=seen["env"], capture_output=True, text=True, timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+
+
+@pytest.mark.parametrize("window_found", [False, True])
+def test_closing_ends_the_launcher_wait(tmp_path, monkeypatch, window_found):
+    """A Zwift indítóablakára / gombjára várás nem tarthatja életben a programot.
+
+    A pywinauto saját várakozása nem szakítható meg: a program a bezárás után
+    akár fél percig a háttérben maradt.
+    """
+    clicked: list[bool] = []
+
+    class Button:
+        def wait(self, _state, timeout):
+            assert timeout <= 1
+            raise TimeoutError
+
+        def click(self):
+            clicked.append(True)
+
+    window = SimpleNamespace(descendants=list, child_window=lambda **_kw: Button())
+
+    class Application:
+        def __init__(self, backend):
+            pass
+
+        def connect(self, **kwargs):
+            assert "timeout" not in kwargs
+            if not window_found:
+                raise RuntimeError("nincs ilyen ablak")
+            return SimpleNamespace(top_window=lambda: window)
+
+    launcher = tmp_path / "ZwiftLauncher.exe"
+    launcher.touch()
+    ctl = FanController(str(tmp_path / "settings.json"))
+    ctl.settings["datasource"].zwift_auto_launch = True
+    ctl.settings["datasource"].zwift_launcher_path = str(launcher)
+    monkeypatch.setitem(
+        sys.modules, "pywinauto", SimpleNamespace(Application=Application))
+    monkeypatch.setattr(
+        controller, "_platform", SimpleNamespace(system=lambda: "Windows"))
+    monkeypatch.setattr(controller.subprocess, "Popen", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ctl, "is_process_running", lambda name: name == "ZwiftLauncher.exe")
+
+    async def scenario():
+        launch = asyncio.create_task(ctl._auto_launch_zwift())
+        await asyncio.sleep(0.3)
+        assert ctl.zwift_launching   # addig a HUD sem zárhat be
+        ctl._shutdown_evt.set()
+        await asyncio.wait_for(launch, 5)
+        assert not ctl.zwift_launching
+
+    asyncio.run(scenario())
+    assert not clicked
+
+
+class TestOperationAbortedByWindows:
+    """A bleak CancelledError-t dob, ha a Windows szakít meg egy műveletet.
+
+    A program ezt a saját leállításának vélte, és a Bluetooth-kapcsolatot
+    onnantól senki nem kezelte.
+    """
+
+    def test_fan_keeps_reconnecting(self, monkeypatch):
+        fan = _ble.BLEFanOutputController(DEFAULT_SETTINGS)
+        fan.reconnect_interval = 0
+        fan._device_address = "AA"
+        attempts: list[int] = []
+
+        async def connect():
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise asyncio.CancelledError
+            client.is_connected = True
+
+        async def disconnect():
+            client.is_connected = False
+            raise asyncio.CancelledError
+
+        async def reply(_uuid, data, response):
+            if data.startswith(b"AUTH:"):
+                client.notified(None, b"AUTH_OK")
+
+        async def start_notify(_uuid, callback):
+            client.notified = callback
+
+        client = SimpleNamespace(
+            is_connected=False, services=[], connect=connect, disconnect=disconnect,
+            start_notify=start_notify, write_gatt_char=reply)
+        monkeypatch.setattr(_ble, "_BLEAK_AVAILABLE", True)
+        monkeypatch.setattr(_ble, "BleakClient", lambda *_a, **_kw: client, raising=False)
+
+        async def scenario():
+            loop = asyncio.create_task(fan._reconnect_loop())
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if fan.is_connected:
+                    break
+            assert fan.is_connected and len(attempts) == 3
+            loop.cancel()   # a valódi leállítás viszont továbbra is leállítja
+            with pytest.raises(asyncio.CancelledError):
+                await loop
+
+        asyncio.run(scenario())
+
+    def test_sensor_keeps_reconnecting(self, monkeypatch):
+        sensor = _ble.BLEHRInputHandler(DEFAULT_SETTINGS, None)
+        sensor.reconnect_interval = 0
+        rounds: list[int] = []
+
+        async def scan_and_subscribe():
+            rounds.append(1)
+            if len(rounds) < 3:
+                raise asyncio.CancelledError
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(_ble, "_BLEAK_AVAILABLE", True)
+        monkeypatch.setattr(sensor, "_scan_and_subscribe", scan_and_subscribe)
+
+        async def scenario():
+            run = asyncio.create_task(sensor.run())
+            await asyncio.sleep(0.1)
+            assert len(rounds) == 3 and not run.done()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+
+        asyncio.run(scenario())
 
 
 def test_frozen_resource_dirs(tmp_path, monkeypatch):

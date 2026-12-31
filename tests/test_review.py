@@ -114,6 +114,95 @@ def test_auth_requires_confirmation(settings, monkeypatch, reply):
     asyncio.run(scenario())
 
 
+def _firmware(pin):
+    """Hamis kliens: PIN nélkül a firmware-hez hasonlóan mindent visszautasít."""
+    client = MagicMock(is_connected=False, services=[], accepted=[], authed=pin is None)
+
+    async def connect():
+        client.is_connected = True
+
+    async def disconnect():
+        client.is_connected = False
+
+    async def start_notify(_uuid, callback):
+        client.reply = lambda data: asyncio.get_running_loop().call_soon(
+            callback, None, bytearray(data))
+
+    async def write(_uuid, data, response):
+        if not client.authed:
+            client.reply(b"AUTH_REQUIRED")
+            return
+        client.accepted.append(data)
+        if data == b"ROLLER:0":
+            client.reply(b"ROLLER_OFF")
+
+    client.connect, client.disconnect = connect, disconnect
+    client.start_notify, client.write_gatt_char = start_notify, write
+    return client
+
+
+@pytest.mark.parametrize("device_pin", ["123456", None])
+def test_missing_pin_is_not_a_working_connection(settings, monkeypatch, caplog, device_pin):
+    """pin_code nélkül a HUD ONLINE-t mutatott, a ventilátor pedig nem mozdult."""
+    async def scenario():
+        client = _firmware(device_pin)
+        monkeypatch.setattr(_ble, "BleakClient", MagicMock(return_value=client))
+        settings["ble_fan"].pin_code = None
+        fan = _ble.BLEFanOutputController(settings)
+        fan._device_address = "simulation"
+        await fan._connect()
+        await fan._send_zone(3)
+        await asyncio.sleep(0.05)
+        if device_pin:
+            assert (fan.is_connected, fan.auth_failed) == (False, True)
+            assert not client.accepted and not client.is_connected
+        else:
+            assert (fan.is_connected, fan.auth_failed) == (True, False)
+            assert client.accepted == [b"ROLLER:1", b"LEVEL:3"]
+            assert await fan._write_raw("ROLLER:0")
+            await asyncio.wait_for(fan.off_confirmed.wait(), 1)
+
+    with caplog.at_level(logging.WARNING, logger="user"):
+        asyncio.run(scenario())
+    assert ("PIN-kódot kér" in caplog.text) == bool(device_pin)
+
+
+@pytest.mark.parametrize("data,bpm", [
+    ([0x00, 131], 131), ([0x01, 0x04, 0x01], 260),
+    ([0x00, 0], None), ([0x01, 0, 0], None),   # elcsúszott pánt
+])
+def test_ble_heart_rate_zero_is_no_measurement(settings, data, bpm):
+    sensor = _ble.BLEHRInputHandler(settings, None)
+    assert sensor._parse_notification(bytes(data)) == bpm
+
+
+def test_fan_is_searched_again_after_a_failed_round(settings, monkeypatch):
+    """Kicserélt vezérlőt / rosszul választott eszközt újraindítás nélkül megtalál."""
+    async def scenario():
+        scans = []
+
+        async def scan(*_args, **_kwargs):
+            scans.append(1)
+            return None, []
+
+        gone = MagicMock(is_connected=False, services=[])
+        gone.connect = AsyncMock(side_effect=OSError("nincs a közelben"))
+        gone.disconnect = AsyncMock()
+        old_address = MagicMock(return_value=gone)
+        monkeypatch.setattr(_ble, "BleakClient", old_address)
+        monkeypatch.setattr(_ble, "_scan_ble_with_autodiscovery", scan)
+        settings["ble_fan"].device_name = None
+        settings["ble_fan"].max_retries = 3
+        fan = _ble.BLEFanOutputController(settings)
+        fan.RETRY_RESET_SECONDS = 0
+        fan._device_address = "régi"
+        for _ in range(5):
+            assert not await fan._reconnect_once()
+        assert old_address.call_count == 3 and scans == [1]
+
+    asyncio.run(scenario())
+
+
 def test_shutdown_without_client_reports_no_success(settings, caplog):
     controller = FanController.__new__(FanController)
     controller._ble_fan = _ble.BLEFanOutputController(settings)
@@ -259,6 +348,43 @@ def test_stale_activity_does_not_hide_profile_world(monkeypatch):
         assert sender.send.called and attempts == [1, 2, 2, 2, 2], attempts
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("retry_after,expected", [
+    (None, [5, 10, 20, 40, 60, 60]),
+    ("30", [30, 30, 30, 40, 60, 60]),
+    ("3600", [120] * 6),
+    ("Wed, 21 Oct 2026 07:28:00 GMT", [5, 10, 20, 40, 60, 60]),
+])
+def test_rate_limit_backs_off(monkeypatch, retry_after, expected):
+    """429 után egyre ritkábban kérdez, és betartja a szerver Retry-After kérését."""
+    from smart_fan_controller.zwift_api import runtime
+    from smart_fan_controller.zwift_api.api import ZwiftAPIClient
+
+    waits = []
+
+    class Stop:
+        def is_set(self):
+            return len(waits) >= 7
+
+        def wait(self, seconds):
+            waits.append(seconds)
+
+    limited = MagicMock(
+        status_code=429, headers={"Retry-After": retry_after} if retry_after else {})
+    riding = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+    riding.json.return_value = {"worldId": 1}
+    client = ZwiftAPIClient(MagicMock())
+    replies = [limited] * 6 + [riding] + [limited] * 9
+    monkeypatch.setattr(client._session, "get", lambda *_a, **_kw: replies.pop(0))
+    monkeypatch.setattr(runtime, "_is_zwift_running", lambda: True)
+    try:
+        runtime.run_polling_loop(
+            client, MagicMock(), runtime.ZwiftDataStore(), MagicMock(), Stop(), 42)
+    finally:
+        client.close()
+    assert waits[:6] == expected
+    assert waits[6] == expected[0]   # egy sikeres válasz után elölről
 
 
 def test_full_capacity_average():

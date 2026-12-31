@@ -15,7 +15,7 @@ from __future__ import annotations
 import concurrent.futures as _cf
 from concurrent.futures.thread import ThreadPoolExecutor as _ThreadPoolExecutor
 
-__version__ = "8.1.1"
+__version__ = "8.2.0"
 
 # Python 3.15 + PySide6 workaround. Python 3.15 imports
 # concurrent.futures.ThreadPoolExecutor lazily (PEP 810 "lazy from"), and
