@@ -1,6 +1,7 @@
 """Radio-free tests for the shipped OTA sender and shared firmware logic."""
 
 import asyncio
+import hashlib
 import importlib.util
 import re
 import shutil
@@ -164,7 +165,8 @@ def test_scan_failure_and_empty_list(monkeypatch, capsys):
 @pytest.mark.parametrize("mode", ["ota", "debug", "constant", "miss"])
 def test_upload_uses_only_requested_device(tmp_path, monkeypatch, capsys, mode):
     image = tmp_path / "app.bin"
-    image.write_bytes(b"\xe9test")
+    body = b"\xe9" + bytes(11) + b"\x05" + bytes(19) + b"\x32\x54\xcd\xab" + bytes(64)
+    image.write_bytes(body + hashlib.sha256(body).digest())
     target, adv = advertisement(ADDRESS, "FanController", -45)
     other, adv2 = advertisement("01:02:03:04:05:06", "FanController", -20)
     devices = {other.address: (other, adv2)}

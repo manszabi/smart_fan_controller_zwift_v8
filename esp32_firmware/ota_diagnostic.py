@@ -1,86 +1,83 @@
 #!/usr/bin/env python3
 """
-OTA diagnostic utility for FanController.
-Analyzes firmware.bin files and checks compatibility with partition tables.
+ota_diagnostic.py — egy firmware .bin fájl ellenőrzése feltöltés előtt.
+
+Megnézi, hogy a fájl ép, OTA-val feltölthető alkalmazás-e, melyik laphoz készült,
+és belefér-e az alkalmazás-partícióba (partitions_custom.csv).
+
+Használat:
+    python3 ota_diagnostic.py build/c3/bin/FanController_OTA_debug.ino.bin
+
+Kilépési kód: 0 = feltölthető, 1 = nem tölthető fel, 2 = hibás használat vagy hiányzó fájl.
 """
 
+import argparse
+import hashlib
 import sys
-import os
+from pathlib import Path
 
-def analyze_firmware(bin_path):
-    """Analyze firmware.bin file header and basic info."""
-    if not os.path.exists(bin_path):
-        print(f"Error: {bin_path} not found")
-        return False
+PARTITIONS = Path(__file__).resolve().parent / "partitions_custom.csv"
+BOARDS = {5: "XIAO ESP32-C3", 13: "XIAO ESP32-C6"}  # esp_chip_id_t
+APP_DESCRIPTOR = bytes.fromhex("3254cdab")  # esp_app_desc_t, 0x20-nál az alkalmazásfájlban
 
+
+def app_partitions(csv: Path = PARTITIONS) -> dict[str, int]:
+    """Az alkalmazás-partíciók neve és mérete bájtban."""
+    sizes = {}
+    for line in csv.read_text(encoding="utf-8").splitlines():
+        fields = [field.strip() for field in line.partition("#")[0].split(",")]
+        if len(fields) >= 5 and fields[1] == "app":
+            sizes[fields[0]] = int(fields[4], 0)
+    return sizes
+
+
+def problems(image: bytes, limit: int) -> list[str]:
+    """Miért nem tölthető fel a fájl OTA-val. Üres lista: feltölthető."""
+    if not image:
+        return ["A fájl üres."]
+    if image[:2] == b"\x1f\x8b":
+        return ["Ez GZIP-tömörített fájl. Csomagold ki, a nyers *.ino.bin kell."]
+    if image[0] != 0xE9:
+        return [f"Az első bájt 0x{image[0]:02X}, 0xE9 kellene. Ez nem alkalmazásfájl, "
+                "az eszköz „rossz firmware” hibával utasítaná el."]
+    if image[0x20:0x24] != APP_DESCRIPTOR:
+        return ["Ez bootloader vagy összefűzött (merged) fájl. Az OTA-hoz a sima *.ino.bin kell."]
+    found = []
+    if int.from_bytes(image[12:14], "little") not in BOARDS:
+        found.append("Nem XIAO ESP32-C3-hoz vagy ESP32-C6-hoz készült.")
+    if hashlib.sha256(image[:-32]).digest() != image[-32:]:
+        found.append("Az ellenőrzőösszeg hibás, a fájl csonka vagy sérült.")
+    if len(image) > limit:
+        found.append(f"Nem fér el az alkalmazás-partícióban ({limit} bájt).")
+    return found
+
+
+def main() -> int:
+    sys.stdout.reconfigure(errors="replace")  # ✓/✗ fájlba irányítva Windowson
+    ap = argparse.ArgumentParser(description="Firmware .bin ellenőrzése OTA-feltöltés előtt")
+    ap.add_argument("file", type=Path, help="pl. build/c3/bin/FanController_OTA_debug.ino.bin")
+    path = ap.parse_args().file
     try:
-        size = os.path.getsize(bin_path)
-        print(f"Firmware file: {bin_path}")
-        print(f"File size: {size} bytes (0x{size:X})")
+        image = path.read_bytes()
+    except OSError as exc:
+        print(f"A fájl nem olvasható: {exc}")
+        return 2
 
-        if size == 0:
-            print("✗ A fájl üres (0 byte) — nincs mit ellenőrizni.")
-            return False
+    partitions = app_partitions()
+    limit = min(partitions.values())
+    print(f"Fájl:       {path}")
+    print(f"Méret:      {len(image)} bájt, az alkalmazás-partíció {len(image) * 100 // limit}%-a")
+    for name, size in partitions.items():
+        print(f"Partíció:   {name}, {size} bájt")
+    found = problems(image, limit)
+    for problem in found:
+        print(f"✗ {problem}")
+    if found:
+        return 1
+    print(f"Lap:        {BOARDS[int.from_bytes(image[12:14], 'little')]}")
+    print("✓ Ép alkalmazásfájl, OTA-val feltölthető. Ellenőrizd, hogy a te lapodhoz készült-e.")
+    return 0
 
-        # Read magic number (first byte should be 0xE9 for an ESP32 app image)
-        with open(bin_path, 'rb') as f:
-            magic = f.read(1)
-
-        if magic[0] == 0xE9:
-            print("✓ Valid ESP32 app image magic (0xE9) — OTA-ra alkalmas")
-        else:
-            print(f"✗ HIBÁS magic byte: 0x{magic[0]:02X} (0xE9 kellene)")
-            print("  → Ez okozza a 'Decryption error'-t az eszközön!")
-            print("  → Rossz fájlt töltesz fel. A helyes az app '*.ino.bin'.")
-            if magic[0] == 0x1F:
-                print("  → 0x1F: ez egy GZIP tömörített fájl, nem nyers .bin.")
-            return False
-
-        return True
-    except Exception as e:
-        print(f"Error analyzing firmware: {e}")
-        return False
-
-def check_partition_table():
-    """Check partition table against app partition size."""
-    # A partíciós tábla a szkript mellett van – ne beégetett abszolút útvonalon
-    PARTITION_FILE = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "partitions_custom.csv"
-    )
-
-    if not os.path.exists(PARTITION_FILE):
-        print(f"Partition file not found: {PARTITION_FILE}")
-        return
-
-    print("\n=== Partition Table Analysis ===")
-    with open(PARTITION_FILE, 'r') as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith('#') or not line:
-                continue
-            parts = [p.strip() for p in line.split(',')]
-            if len(parts) >= 5:
-                name, typ, offset, size = parts[0], parts[1], parts[3], parts[4]
-                if typ == 'app':
-                    size_dec = int(size, 16)
-                    # offset/size already carry the "0x" prefix from the CSV (pl. "0x10000")
-                    print(f"{name:8} @ {offset} ({size} = {size_dec:,} bytes)")
-
-def main():
-    print("=== FanController OTA Diagnostic ===\n")
-
-    if len(sys.argv) > 1:
-        firmware_path = sys.argv[1]
-    else:
-        # Try to find firmware in Arduino build directories
-        print("Usage: python3 ota_diagnostic.py <firmware.bin>")
-        print("\nOr provide the full path to the compiled firmware.bin from:")
-        print("  ~/.arduino15/packages/esp32/hardware/esp32/*/tools/...")
-        print("  or your Arduino project build directory")
-        return
-
-    analyze_firmware(firmware_path)
-    check_partition_table()
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

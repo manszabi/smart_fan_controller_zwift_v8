@@ -17,17 +17,18 @@ tárol (a rutin „sikeres/info" sorok nem), és az **első sora** mindig a stab
 firmware-verzió (`[ver]`, sticky):
 
 ```
-[ver] 7.14.0
-[boot]  CRC32 self-test FAIL -> OTA off. Just serial update!
-[boot]  reason=BROWNOUT(11) heap=... min=...
-[boot]  loop-break idle n=...
+[ver] 7.22.0
+[boot] reason=BROWNOUT(9) heap=... min=...
+[boot] loop-break idle n=...
 [lowmem] heap=... min=... t=...s
-[relay] 1 2 ACTIVE ST zone=...
 [relay] 3 STUCK zone=...
-[relay] main stuck!
-[ota]   bad magic=0x.. size=...
-[ota]   crc retry part=... try=...
+[relay] no AC (mains/main relay) zone=...
+[relay] 2 NOAC zone=...
+[ota] bad magic=0x.. size=...
+[ota] crc retry
 ```
+
+A teljes lista magyarázattal a [README-ben](README.md#diagnosztikai-napló) van.
 
 **Használat:**
 
@@ -44,8 +45,11 @@ python3 diag_client.py --pin 123456 --address AA:BB:CC:DD:EE:FF --clear
 **Opciók:**
 - `--pin PIN` — BLE AUTH PIN (alapért: 123456)
 - `--address MAC` — BLE cím (ha nincs, név alapján keres)
-- `--clear` — napló törlése az lekérés után
+- `--clear` — napló törlése a lekérés után
 - `--timeout N` — lekérés timeout másodpercben (alapért: 15)
+
+**Kilépési kód:** `0` sikerült, `1` nincs meg az eszköz, `2` nem válaszol, `3` rossz PIN,
+`4` a napló nem érkezett meg, `5` a törlés nem igazolt.
 
 **Tip:** Futtatás közben időnként ellenőrizve (fejlesztéskor/edzéskor) azonnal látható az új reset/lowmem eset.
 
@@ -57,16 +61,16 @@ Folyamatosan váltogatja a ventilátor fokozatokat BLE-n, hogy gyorsabban reprod
 
 - Relé ki/be kapcsolgatás + fokozat-váltás = a legdurvább terhelés (induktív surge + BLE TX)
 - Figyeli a BLE kapcsolat-leállás **idejét** és a **váltásszámot**
-- Opcionálisan percenkénti diag-napló ellenőrzés az új reset-ek után
+- Opcionálisan percenkénti diag-napló ellenőrzés: kiírja az új bejegyzéseket
 
 **Használat:**
 
 ```bash
-# Parancssorból / PowerShell-ből — végtelen edzés, 1→2→3 fokozat, 3 mp-enként:
+# Parancssorból / PowerShell-ből — végtelen edzés, 0→1→2→3 fokozat, 3 mp-enként:
 python3 fan_stress.py
 
-# 45 perc, durva relé-stressz, percenkénti reset-ellenőrzés, CSV naplóval:
-python3 fan_stress.py --duration 2700 --roller-toggle --check-interval 60 --log stress.csv
+# 45 perc, durva relé-stressz, percenkénti reset-ellenőrzés, naplófájllal:
+python3 fan_stress.py --duration 2700 --roller-toggle --check-interval 60 --log stress.log
 
 # Gyors edzés újracsatlakozással (leállás után folytatja):
 python3 fan_stress.py --dwell 1 --reconnect
@@ -78,16 +82,20 @@ python3 fan_stress.py --levels 1,1,2,2,3,3
 **Opciók:**
 - `--pin PIN` — BLE AUTH PIN (alapért: 123456)
 - `--address MAC` — BLE cím
-- `--levels L1,L2,...` — fokozatok sorrendje (alapért: 1,2,3; 0 = ki)
+- `--levels L1,L2,...` — fokozatok sorrendje (alapért: 0,1,2,3; 0 = ki)
 - `--dwell N` — másodperc fokozatonként (alapért: 3)
 - `--roller-toggle` — ROLLER ki/be a ciklusok között (durvább stressz)
 - `--off-dwell N` — OFF állapot hossza (alapért: 1)
-- `--cycles N` — ciklusok száma (0 = végtelen)
-- `--duration N` — max futásidő másodpercben (0 = korlátlan)
+- `--cycles N` — ciklusok száma az egész futásra (0 = végtelen)
+- `--duration N` — max futásidő másodpercben, újracsatlakozásokkal együtt (0 = korlátlan)
 - `--check-interval N` — DIAG napló-ellenőrzés N mp-enként (0 = ki)
 - `--reconnect` — leállás után újracsatlakozás
 - `--reconnect-wait N` — várakozás újracsatlakozás előtt (alapért: 5)
-- `--log FÁJL` — naplózás CSV/szöveges fájlba
+- `--log FÁJL` — a kiírt sorok mentése szövegfájlba (hozzáfűz)
+
+**Kilépési kód:** `0` a kért ciklusszám vagy futásidő letelt, `1` hiba, rossz PIN vagy
+kapcsolatszakadás. Rossz PIN-nél `--reconnect` mellett is megáll, mert a vezérlő öt
+próba után 60 mp-re zárol.
 
 **Tipikus eredmények:**
 
@@ -100,19 +108,36 @@ python3 fan_stress.py --levels 1,1,2,2,3,3
 
 ---
 
-### 3. `ota_diagnostic.py` — OTA firmware.bin diagnózis
+### 3. `ota_diagnostic.py` — firmware .bin ellenőrzése feltöltés előtt
 
-A firmware fájl első byte-jait ellenőrzi (0xE9 = OK, más = rossz fájl → "Decryption error" az eszközön):
+Eldönti, hogy a fájl ép alkalmazás-e, melyik laphoz készült (C3 vagy C6), és belefér-e
+az alkalmazás-partícióba:
 
 ```bash
-# Parancssorból:
-python3 ota_diagnostic.py firmware.bin
-
-# Windows:
-ota_diagnostic.bat firmware.bin
+python3 ota_diagnostic.py build/c3/bin/FanController_OTA_debug.ino.bin
 ```
 
-**Miért kell:** Az OTA "Decryption error" gyakran azt jelenti, hogy rossz fájlt küldtél (pl. `.merged.bin`, `.partitions.bin`, vagy gzip-elt), nem a titkosítással van baj.
+**Miért kell:** az első bájt (0xE9) önmagában nem elég, mert a `.bootloader.bin` és a
+`.merged.bin` is ezzel kezdődik. Ellenőrzés nélkül a rossz, a csonka vagy a más laphoz
+készült fájl csak a percekig tartó feltöltés után derülne ki. Ugyanezt a `sender/ota.py`
+feltöltés előtt magától is ellenőrzi.
+
+**Kilépési kód:** `0` feltölthető, `1` nem tölthető fel, `2` hibás használat vagy hiányzó fájl.
+
+---
+
+### 4. `serial_monitor.py` — soros monitor
+
+Az USB-n küldött sorokat időbélyeggel írja ki, és küldeni is tud (`send`, `hex`). Ha
+kihúzod vagy újraindítod az eszközt, magától visszacsatlakozik.
+
+```bash
+python -m pip install pyserial
+python3 serial_monitor.py
+```
+
+A firmware alapból **nem** ír a soros portra, lásd a
+[Közvetlen monitorozás](#közvetlen-monitorozás-fejlesztéskor) részt.
 
 ---
 
@@ -139,7 +164,7 @@ ota_diagnostic.bat firmware.bin
    ```bash
    python3 ota_diagnostic.py FanController_OTA_debug.ino.bin
    ```
-   Ha "magic=0xE9", akkor OK. Ha nem, rossz fájlt választottál.
+   `✓ Ép alkalmazásfájl` esetén tölthető fel, különben kiírja, mi a baj vele.
 
 ---
 
@@ -176,32 +201,25 @@ Az "inteligens alkalmazáskezelés" (Windows Defender SmartScreen) blokkolja a l
 **Megjegyzés:** Ha az ablak még így is bezáródik, a Python scriptek már pauzálnak az Enterre: nyomj Entert az ablak bezárásához.
 
 ### "Nem található a FanController"
-- Az eszköz BLE advertising-ja ki van-e kapcsolva?
+- Kézi módban a BLE ki van kapcsolva, három kattintás kapcsolja vissza.
+- Alvó eszköz nem látható, a gomb ébreszti. Egyszerre csak egy program csatlakozhat, zárd be a vezérlőt.
 - `--address` megadása: `python3 diag_client.py --address AA:BB:CC:DD:EE:FF`
 
 ### "AUTH sikertelen"
 - Rossz PIN? Alapért: `123456`. Próbáld `--pin`-nel.
-- Auth lockout (5 sikertelen kísérlet után) → reset gombbal térj vissza, vagy várd meg a 60 másodperces feloldást.
+- 5 hibás próba után a vezérlő 60 másodpercig semmilyen PIN-t nem fogad el. Várd ki, majd próbáld a helyes PIN-nel.
 
 ---
 
-## Videó / Közvetlen Monitorozás (fejlesztéskor)
+## Közvetlen monitorozás (fejlesztéskor)
 
-Ha USB-soros hozzáféréssel rendelkezel (nem csak BLE), a serial output többet mutat:
+USB-kapcsolattal a soros kimenet többet mutat, mint a BLE-napló. Használd a
+`serial_monitor.py`-t vagy az Arduino IDE Serial Monitorát, 115200 baud sebességgel.
 
-```bash
-# Arduino IDE Series Monitor, 115200 baud
-# Vagy (Linux): cat /dev/ttyUSB0
-# Vagy (Windows): com port -> Putty, 115200
-```
-
-Figyeld az `otaLoop()` vagy `stateMachineStep()` sorát, ha "leállást" suspectzalsz.
-
-> **v7.13.0-tól — a soros kimenet feltételhez kötött:** a `Serial.begin(115200)` csak
-> akkor fut le, ha a firmware forrásának elején a `DEBUG`, `OTA_DEBUG` vagy `BOOT_DIAG`
-> kapcsolók **valamelyike** `1` (alapból `DEBUG=1`, `BOOT_DIAG=1`). Ha mindhárom `0`,
-> **nincs soros kimenet** (és a `Serial` el sem indul) — ekkor a diagnózist BLE-n a
-> `diag_client.py`-vel kell lekérni. Az OTA per-csomag részletekhez `OTA_DEBUG=1` kell.
+> **A soros kimenet alapból ki van kapcsolva.** A `Serial.begin(115200)` csak akkor fut
+> le, ha a firmware forrásának elején a `DEBUG`, `OTA_DEBUG` vagy `BOOT_DIAG` kapcsolók
+> **valamelyike** `1`. Kiadásban mindhárom `0`, ekkor a diagnózist BLE-n a
+> `diag_client.py`-vel kell lekérni. Az OTA csomagonkénti részleteihez `OTA_DEBUG=1` kell.
 
 ---
 
@@ -212,4 +230,6 @@ Figyeld az `otaLoop()` vagy `stateMachineStep()` sorát, ha "leállást" suspect
 - **v7.13.0**: AC-érzékelés a relé **bontó (NC) érintkezőjére** került (soros fan-tekercsek miatt), bekötés-leképezés a `FAN_SENSE_AC_MEANS_ENGAGED=0` makróval; a detektálás **LOW-alapú**, így az opto-kimeneti RC-szűrő kiesése sem ad téves STUCK-ot. A STUCK/NOAC diag-naplózás változatlan. A **soros kimenet egységesítve**: `Serial.begin` csak `DEBUG`/`OTA_DEBUG`/`BOOT_DIAG` valamelyikénél.
 - **v7.14.0**: `RELAY_ROLLER`→`RELAY_MAIN` (görgő + ventilátor táp); **bootkori relé-önteszt** beragadt fő relé detektálással (`[relay] main stuck!` → failsafe); **CRC32 önteszt → OTA letiltás** FAIL-nél; **diag.log csak hibák** + sticky `[ver]` verziósor + `[relay]` cimkék (a `[sleep]`/health-check-OK info-sorok kivéve).
 
-Frissítés után a diag napló `[ver]`, `[boot]`, `[lowmem]`, `[relay]`, `[ota]` sorokat fog rögzíteni (info-sorok, pl. `[sleep]`, nincsenek).
+- **v7.22.0**: új naplósorok a hálózatkimaradásra (`[relay] no AC`) és a be nem húzó relére (`[relay] N NOAC`).
+
+A további változások a [verhistory.md](verhistory.md) fájlban vannak.

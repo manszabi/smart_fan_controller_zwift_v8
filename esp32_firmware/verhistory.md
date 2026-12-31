@@ -654,3 +654,49 @@ Az `ota.py` szimulált eszközzel tesztelve (helyes / hibás PIN, zárolás, AUT
 - Az ESP-IDF új GPIO-ébresztési API-ja és több egyidejű ébresztési ok kezelése.
 - A `verifyRollbackLater()` megakadályozza a korai jóváhagyást. A próba a BLE indulásakor kezdődik, és a gombos kikapcsolás sem rövidíti le.
 - Mindkét XIAO-cél fordítása 4.0.0-val. Új tesztek a hitelesítéshez, időhatárokhoz, parancsokhoz és a Windows OTA-küldő UUID-ihez.
+
+## v7.21.0 → v7.22.0 — Átvilágítás szimulátorral (2026-12-31)
+
+A teljes vázlat PC-n is futtatható (`tests/firmware_sim.cpp`), így a hibákat a 7.21.0-n
+elő lehetett idézni. A 25 forgatókönyvből a 7.21.0 tizenötöt nem teljesít, a 7.22.0
+mindet.
+
+- **[FIX-ESP-69]** **Forgó görgő, álló ventilátor.** Az `enableRelays()` mindhárom
+  fokozat-relét elengedi. Ha a fokozatot még álló görgőnél kérték (app vagy dupla
+  kattintás), a görgő indulásakor a fokozat értéke megmaradt, a reléje viszont nem húzott
+  be, és ugyanazt a fokozatot újra kérve sem történt semmi. Az `activateMain()` most a
+  szokásos váltási úton újra behúzza.
+- **[FIX-ESP-70]** **Később magától elinduló görgő.** A hurok-megszakító, a `PANIC` és más,
+  nem visszaállító indulások után a „görgő aktív volt" jelzés az RTC-ben és az NVS-ben
+  megmaradt. Egy órákkal későbbi brownout vagy watchdog-reset ezért elindította a rég álló
+  görgőt. Most minden ilyen indulás törli a jelzést (`forgetRelayState()`).
+- **[FIX-ESP-71]** A tápfeszültség-tüske miatti reset (`PWR_GLITCH`) után is visszaáll a
+  görgő és a fokozat, mint brownout után. A napló a többi új reset-okot is néven nevezi.
+- **[FIX-ESP-72]** **Flash-írás a relékapcsolás pillanatában.** Az 5 perces kényszerített
+  mentés az utolsó írástól számolt, ezért 5 perc egyenletes tekerés után minden
+  fokozatváltás azonnal írt, épp a brownout-veszélyes pillanatban. Most az első nem mentett
+  váltástól számol. A görgő állapotával együtt a fokozat is mentésre kerül.
+- **[FIX-ESP-73]** Relé-hibánál előbb a kimenetek kapcsolnak le, a napló és az NVS írása
+  csak utána jön. A bootteszt hibaága is ezt az utat használja.
+- **[FIX-ESP-74]** Járó görgőnél a hálózat, a biztosíték vagy a fő relé kiesése eddig
+  `1 STUCK`-ként került a naplóba, vagyis egy hibátlan relét nevezett meg. Az új sor
+  `[relay] no AC (mains/main relay)`.
+- **[FIX-ESP-75]** Az ébresztő gombnyomás nem parancs. Eddig a körülbelül 1,5–3 másodpercig
+  nyomva tartott gomb elengedésekor a görgő is elindult.
+- **[FIX-ESP-76]** Egyszerre egy kliens csatlakozhat, ezért egy PIN nélkül csatlakozva
+  maradó eszköz végleg kizárta az appot. Most 60 mp után a vezérlő bontja a kapcsolatot.
+- **[FIX-ESP-77]** A leírt NOAC-bejegyzés valójában sosem került a `diag.log`-ba. Most
+  relénként és bootonként egyszer bekerül.
+- **[FIX-ESP-78]** Automata módra váltás (3× kattintás) után a gomb 2 mp-es elsőbbsége
+  eldobta a gyorsan visszacsatlakozó app fokozatát, amelyet az csak a következő változáskor
+  küldene újra.
+- A `loop()` végén 1 ms szünet van. Eddig a processzor folyamatosan teljes terheléssel
+  futott.
+- **PC-s eszközök.** A `serial_monitor.py` USB-kihúzás után visszacsatlakozik. Az
+  `ota_diagnostic.py` és a `sender/ota.py` a fejléc és az ellenőrzőösszeg alapján ismeri fel
+  a feltölthető fájlt. A `fan_stress.py` rossz PIN-nél megáll, a ciklusszám és az időkorlát
+  újracsatlakozás után is folytatódik, a hibás futás kilépési kódja nem 0.
+- OneButton 2.6.2, `actions/checkout@v7`.
+
+*Ellenőrzés: mindkét lapra figyelmeztetés nélkül fordul, a szimulátor minden
+forgatókönyve átmegy. Valódi eszközön még nem futott.*

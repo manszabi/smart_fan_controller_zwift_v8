@@ -21,23 +21,29 @@ heap-figyelés nincs. Helyette:
 
 Használat:
     pip install bleak
-    python3 fan_stress.py                          # végtelen, LEVEL 1,2,3, 3s/fokozat
+    python3 fan_stress.py                          # végtelen, LEVEL 0,1,2,3, 3s/fokozat
     python3 fan_stress.py --dwell 2 --cycles 50
     python3 fan_stress.py --roller-toggle           # ROLLER ki/be is minden ciklusban (durvább)
     python3 fan_stress.py --duration 2700           # max 45 perc
     python3 fan_stress.py --check-interval 60        # percenként diag-napló ellenőrzés
-    python3 fan_stress.py --reconnect --log stress.csv
+    python3 fan_stress.py --reconnect --log stress.log
     python3 fan_stress.py --address AA:BB:CC:DD:EE:FF --pin 123456
+
+Kilépési kód: 0 = a kért ciklusszám vagy futásidő letelt, 1 = hiba vagy "leállás".
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import time
 from datetime import datetime
 
-from bleak import BleakClient, BleakScanner
+try:
+    from bleak import BleakClient, BleakScanner
+except ModuleNotFoundError:
+    sys.exit('Hiányzik a bleak. Telepítés: python -m pip install "bleak>=3.1.0"')
 
 DEVICE_NAME = "FanController"
 FFE1 = "0000ffe1-0000-1000-8000-00805f9b34fb"
@@ -59,11 +65,32 @@ def log(msg: str, fh=None) -> None:
 
 
 class StressState:
+    """Az egész futás állapota; az újracsatlakozás nem kezdi elölről."""
+
     def __init__(self):
+        self.start = time.monotonic()
+        self.cycles = 0
         self.switches = 0
-        self.boot_lines = 0      # diag naplóból: hány [boot] (reset) sor
-        self.lowmem_lines = 0    # diag naplóból: hány [lowmem] sor
-        self.last_boot_lines = 0
+        self.boot_lines = 0      # a futás alatt a naplóba került [boot] (reset) sorok
+        self.lowmem_lines = 0    # ugyanez a [lowmem] sorokra
+        self.diag = None         # a legutóbb látott napló sorai
+
+
+def new_lines(old: list[str], current: list[str]) -> list[str]:
+    """A napló `old` óta érkezett sorai. Az eszköz a legrégebbieket közben eldobhatja,
+    ezért a sorok számából nem látszana, hogy van-e új."""
+    for dropped in range(len(old) + 1):
+        kept = old[dropped:]
+        if current[:len(kept)] == kept:
+            return current[len(kept):]
+    return current
+
+
+def level_list(text: str) -> list[int]:
+    levels = [int(s) for s in text.split(",") if s.strip()]
+    if not levels or not all(0 <= n <= 3 for n in levels):
+        raise ValueError(text)
+    return levels
 
 
 async def find_address(args) -> str | None:
@@ -79,8 +106,8 @@ async def find_address(args) -> str | None:
 
 
 async def run_session(address: str, args, st: StressState, fh) -> str:
-    """Egy kapcsolat-munkamenet. Visszaadja a véget okát:
-    'done' | 'duration' | 'disconnect' | 'error'."""
+    """Egy kapcsolat-munkamenet. Visszaadja a vége okát:
+    'done' | 'duration' | 'disconnect' | 'auth' | 'error'."""
 
     disconnected = asyncio.Event()
     auth_ok = False
@@ -132,22 +159,19 @@ async def run_session(address: str, args, st: StressState, fh) -> str:
         except asyncio.TimeoutError:
             log("DIAG? timeout (lehet, hogy lefagyott).", fh)
             return
-        text = diag_buf.decode("utf-8", "replace")
-        boots = text.count("[boot]")
-        lowmems = text.count("[lowmem]")
-        if boots > st.last_boot_lines:
-            log(f"*** ÚJ RESET a diag naplóban! [boot] sorok: "
-                f"{st.last_boot_lines} -> {boots} ***", fh)
-            # írjuk ki az utolsó boot sort
-            for ln in text.splitlines():
-                if "[boot]" in ln:
-                    last_boot = ln
-            log(f"    utolsó boot: {last_boot}", fh)
-        if lowmems > st.lowmem_lines:
-            log(f"*** ÚJ [lowmem] esemény! {st.lowmem_lines} -> {lowmems} ***", fh)
-        st.boot_lines = boots
-        st.last_boot_lines = boots
-        st.lowmem_lines = lowmems
+        lines = [ln for ln in diag_buf.decode("utf-8", "replace").splitlines()
+                 if not ln.startswith("[ver]")]
+        fresh = [] if st.diag is None else new_lines(st.diag, lines)
+        st.diag = lines
+        for ln in fresh:
+            if ln.startswith("[boot]"):
+                st.boot_lines += 1
+                log(f"*** ÚJ RESET a diag naplóban! {ln} ***", fh)
+            elif ln.startswith("[lowmem]"):
+                st.lowmem_lines += 1
+                log(f"*** ÚJ [lowmem] esemény! {ln} ***", fh)
+            else:
+                log(f"új naplósor: {ln}", fh)
 
     try:
         await client.start_notify(FFE1, on_notify)
@@ -161,33 +185,30 @@ async def run_session(address: str, args, st: StressState, fh) -> str:
             log("AUTH timeout.", fh)
             return "error"
         if not auth_ok:
-            log("AUTH sikertelen (rossz PIN / lezárva).", fh)
-            return "error"
+            log("AUTH sikertelen (rossz PIN, vagy 60 mp-es zárolás).", fh)
+            return "auth"
         log("AUTH OK — stressz indul.", fh)
 
         # kiindulási diag-állapot (hány reset volt eddig)
         if args.check_interval:
             await fetch_diag()
-            log(f"Kiindulás: [boot]={st.boot_lines} [lowmem]={st.lowmem_lines}", fh)
+            log(f"A naplóban most {len(st.diag or [])} bejegyzés van.", fh)
 
         # rendszer bekapcsolása
         await send(b"ROLLER:1")
         log("-> ROLLER:1 (rendszer be)", fh)
 
-        levels = [int(s) for s in args.levels.split(",") if s.strip() != ""]
-        start = time.monotonic()
         last_check = time.monotonic()
-        cycle = 0
 
         while not disconnected.is_set():
-            if args.duration and (time.monotonic() - start) >= args.duration:
+            if args.duration and (time.monotonic() - st.start) >= args.duration:
                 log(f"Elérte a max futásidőt ({args.duration}s).", fh)
                 return "duration"
-            if args.cycles and cycle >= args.cycles:
+            if args.cycles and st.cycles >= args.cycles:
                 log(f"Elérte a ciklusszámot ({args.cycles}).", fh)
                 return "done"
 
-            for lvl in levels:
+            for lvl in args.levels:
                 if disconnected.is_set():
                     break
                 await send(f"LEVEL:{lvl}".encode())
@@ -209,7 +230,8 @@ async def run_session(address: str, args, st: StressState, fh) -> str:
                     await send(b"ROLLER:1")
                     log("-> ROLLER:1", fh)
 
-            cycle += 1
+            if not disconnected.is_set():
+                st.cycles += 1
 
         return "disconnect"
     except Exception as e:
@@ -233,7 +255,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description="FanController stressz-teszt (fokozat-edzés) BLE-n")
     ap.add_argument("--pin", default="123456", help="BLE AUTH PIN (alapért: 123456)")
     ap.add_argument("--address", default=None, help="BLE MAC/UUID (ha nincs, név alapján keres)")
-    ap.add_argument("--levels", default="0,1,2,3", help="fokozatok sorrendje (alapért: 0,1,2,3; 0 = ki)")
+    ap.add_argument("--levels", type=level_list, default="0,1,2,3", help="fokozatok sorrendje (alapért: 0,1,2,3; 0 = ki)")
     ap.add_argument("--dwell", type=float, default=3.0, help="másodperc fokozatonként (alapért: 3)")
     ap.add_argument("--roller-toggle", action="store_true", help="ROLLER ki/be a ciklusok között (durvább stressz)")
     ap.add_argument("--off-dwell", type=float, default=1.0, help="OFF állapot hossza --roller-toggle esetén (alapért: 1)")
@@ -248,7 +270,7 @@ async def main() -> int:
 
     fh = open(args.log, "a", encoding="utf-8") if args.log else None
     st = StressState()
-    run_start = time.monotonic()
+    reason = "error"
 
     try:
         address = await find_address(args)
@@ -258,11 +280,11 @@ async def main() -> int:
         while True:
             reason = await run_session(address, args, st, fh)
 
-            if reason in ("done", "duration"):
+            if reason in ("done", "duration", "auth"):  # rossz PIN-nel hiába próbálnánk újra
                 break
 
             if reason == "disconnect":
-                elapsed = time.monotonic() - run_start
+                elapsed = time.monotonic() - st.start
                 log(f"!!! KAPCSOLAT MEGSZAKADT {elapsed:.0f}s ({elapsed/60:.1f} perc) után, "
                     f"{st.switches} fokozat-váltás közben — EZ a 'leállás' tünet. !!!", fh)
                 if not args.reconnect:
@@ -276,19 +298,20 @@ async def main() -> int:
             await asyncio.sleep(args.reconnect_wait)
 
     finally:
-        total = time.monotonic() - run_start
+        total = time.monotonic() - st.start
         log("=" * 50, fh)
         log("ÖSSZEGZÉS:", fh)
         log(f"  futásidő:         {total:.0f}s ({total/60:.1f} perc)", fh)
         log(f"  fokozat-váltások:  {st.switches}", fh)
+        log(f"  teljes ciklusok:   {st.cycles}", fh)
         if args.check_interval:
-            log(f"  diag [boot] sorok: {st.boot_lines} (reset-ek)", fh)
-            log(f"  diag [lowmem]:     {st.lowmem_lines}", fh)
+            log(f"  új [boot] sorok:   {st.boot_lines} (resetek)", fh)
+            log(f"  új [lowmem] sorok: {st.lowmem_lines}", fh)
         log("Részletekért:  python3 diag_client.py", fh)
         log("=" * 50, fh)
         if fh:
             fh.close()
-    return 0
+    return 0 if reason in ("done", "duration") else 1
 
 
 if __name__ == "__main__":
@@ -296,8 +319,8 @@ if __name__ == "__main__":
         raise SystemExit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\nMegszakítva (Ctrl+C).")
+        raise SystemExit(130) from None
     finally:
-        import sys
         if sys.platform == "win32":
             try:
                 input("\nNyomj Entert az ablak bezárásához...")

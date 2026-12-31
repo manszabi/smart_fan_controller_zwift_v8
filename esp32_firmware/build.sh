@@ -1,7 +1,7 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
 # FanController_OTA_debug fordítása Seeed XIAO ESP32-C3 vagy ESP32-C6 boardra.
-# Előfeltétel: arduino-cli + esp32 core 4.0.0 + OneButton 2.6.1, lásd a
+# Előfeltétel: arduino-cli + esp32 core 4.0.0 + OneButton 2.6.2, lásd a
 # README „Fordítás (build)" fejezetét.
 #
 # Cél kiválasztása a TARGET környezeti változóval (alapértelmezett: c3):

@@ -5,7 +5,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parents[1] / "esp32_firmware"
 LOCAL = {"BEVEZETO.md", "UPSTREAM_COMMIT"}
-UPSTREAM = {".gitignore", ".gitattributes", "todo"}
+UPSTREAM = {".gitignore", ".gitattributes", "todo", "ATNEZES.md"}
 
 
 def files(path: Path) -> set[str]:

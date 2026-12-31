@@ -58,6 +58,13 @@ Diagnosztikai módban a küldő kiírja a fájlméretet, a részek számát, a k
 lépéseit és az újraküldéseket. Ha a cél kimaradt a listából, a szokásos
 20 másodperces cím szerinti keresést is megpróbálja.
 
+## A fájl ellenőrzése
+
+A küldő a csatlakozás előtt megnézi, hogy a fájl ép alkalmazás-e, és kiírja, melyik
+laphoz készült (`XIAO ESP32-C3` vagy `XIAO ESP32-C6`). A bootloader-, a merged-, a csonka
+és a más chiphez készült fájlt elutasítja. Azt, hogy a te eszközöd melyik lap, nem tudja
+lekérdezni, ezért a kiírt lapnevet hasonlítsd össze a sajátoddal.
+
 ## Átvitel és kilépési kódok
 
 Kapcsold ki a görgőt és a ventilátort, zárd be a vezérlőt, majd futtasd a
