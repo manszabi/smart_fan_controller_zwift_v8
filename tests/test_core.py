@@ -390,6 +390,11 @@ class TestPowerZonesConfig:
         assert cfg.min_watt == 50
         assert cfg.max_watt == 800
 
+    def test_max_watt_allows_a_sprinter(self):
+        """1000 W feletti korlát is megadható, különben a sprint adata elveszne."""
+        assert PowerZonesConfig.from_dict({"max_watt": 2000}).max_watt == 2000
+        assert PowerZonesConfig(max_watt=3000).max_watt == 3000
+
     def test_from_dict_min_watt_out_of_range_ignored(self):
         """min_watt > 1000 → from_dict figyelmen kívül hagyja (default marad)."""
         cfg = PowerZonesConfig.from_dict({"min_watt": 5000})
@@ -401,7 +406,7 @@ class TestPowerZonesConfig:
         assert cfg.min_watt == 0  # default
 
     def test_from_dict_max_watt_out_of_range_ignored(self):
-        """max_watt > 1000 → default marad."""
+        """max_watt > 3000 → default marad."""
         cfg = PowerZonesConfig.from_dict({"max_watt": 9999})
         assert cfg.max_watt == 1000  # default
 
@@ -492,7 +497,7 @@ class TestPowerZonesConfig:
         assert cfg.max_watt == 1000
 
     def test_post_init_max_watt_too_high(self):
-        """max_watt > 1000 → 1000-re javítva."""
+        """max_watt > 3000 → 1000-re javítva."""
         cfg = PowerZonesConfig(max_watt=5000)
         assert cfg.max_watt == 1000
 
@@ -3127,8 +3132,8 @@ class TestProcessWatch:
         monkeypatch.setattr(pw, "_IS_WINDOWS", False)
         assert pw.process_running("ZwiftApp.exe") is None
 
-    def test_callers_interpret_unknown_differently(self, monkeypatch):
-        """A HUD 'nem fut'-ként, a Zwift poller 'ne lépj ki'-ként érti."""
+    def test_unknown_stays_distinguishable(self, monkeypatch):
+        """A "nem tudom" nem "nem fut": sem a HUD, sem a poller ne lépjen ki rá."""
         from smart_fan_controller.controller import FanController
         from smart_fan_controller.zwift_api import runtime
 
@@ -3139,7 +3144,7 @@ class TestProcessWatch:
             "smart_fan_controller.zwift_api.runtime.process_running",
             lambda _n: None,
         )
-        assert FanController.is_process_running("ZwiftApp.exe") is False
+        assert FanController.is_process_running("ZwiftApp.exe") is None
         assert runtime._is_zwift_running() is True
 
     def test_toolhelp_failure_falls_back_to_tasklist(self, monkeypatch):

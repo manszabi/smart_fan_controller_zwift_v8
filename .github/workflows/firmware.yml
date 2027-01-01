@@ -1,12 +1,12 @@
 name: firmware
 
-# A firmware fordítása minden PR-nél és a main-re pushnál, hogy a CI elbukjon,
-# ha a sketch nem fordul. A fordítást a repó build.sh-ja végzi (egyetlen
+# A firmware fordítása minden PR-nél, valamint a main és a claude/ ágakra pushnál,
+# hogy a CI elbukjon, ha a sketch nem fordul. A fordítást a repó build.sh-ja végzi (egyetlen
 # igazságforrás a board/FQBN/partíció beállításokhoz).
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   workflow_dispatch:
 
 permissions:
@@ -23,7 +23,7 @@ jobs:
       matrix:
         target: [c3, c6]   # XIAO ESP32-C3 / ESP32-C6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: arduino-cli telepítése
         uses: arduino/setup-arduino-cli@v2
@@ -35,7 +35,7 @@ jobs:
             https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@4.0.0
-          arduino-cli lib install OneButton@2.6.1
+          arduino-cli lib install OneButton@2.6.2
 
       - name: Fordítás (a sketch figyelmeztetései hibának számítanak)
         run: |
@@ -52,12 +52,12 @@ jobs:
   mirror:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: pin
         run: |
           grep -Ex '[0-9a-f]{40}' esp32_firmware/UPSTREAM_COMMIT
           echo "sha=$(cat esp32_firmware/UPSTREAM_COMMIT)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: manszabi/FanController_OTA_debug
           ref: ${{ steps.pin.outputs.sha }}

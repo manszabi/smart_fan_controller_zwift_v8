@@ -12,7 +12,52 @@ a verziószámozás a [Semantic Versioning](https://semver.org/) sémát
 
 ---
 
-## [Unreleased]
+## [8.2.0] – 2026-12-31
+
+### Átnézés (2026-12-31)
+
+Javítva:
+
+- **Végleg leálló részegység** (`processors/processors.py`): négy, órákkal
+  egymás után jött hiba összeadódott, és leállította például a
+  ventilátor-kezelést. Öt perc hibátlan futás után a számlálás újraindul. Ha egy
+  részegység mégis végleg leáll, arról üzenet jelenik meg.
+- **Windows által megszakított Bluetooth-művelet** (`handlers/_ble.py`): a
+  program saját leállításnak hitte, és újraindításig nem csatlakozott többé.
+- **Hiányzó PIN** (`pin_code: null`): a HUD `ONLINE`-t mutatott, a ventilátor
+  viszont nem mozdult. Most `PIN FAIL` látszik, és üzenet mondja meg a teendőt.
+- **Kicserélt vagy tévesen kiválasztott ventilátor-vezérlő**: 10 sikertelen
+  próbálkozás után a program újra keres, nem a régi címet hívja örökké.
+- **1000 W feletti sprint**: a `max_watt` legfeljebb 1000 lehetett, az ennél
+  nagyobb mérés kimaradt az átlagból. Az új felső korlát 3000, az alapérték
+  1000 maradt.
+- **0 bpm** (elcsúszott vagy száraz pánt) BLE-n és ANT+-on friss adatnak
+  számított. Most kiesés, ahogy a Zwift-forrásnál eddig is.
+- **Zwift-adat hálózati hiba után** (`exitcodes.py`, `controller.py`): ha a
+  bejelentkezés 4,5 percig nem sikerült, a lekérdező az egész edzésre leállt.
+  Most újraindul.
+- **Zwift-adat más mappából indítva** (`controller.py`): parancsikonból vagy
+  ütemezett feladatból, más munkakönyvtárral a lekérdező nem találta a csomagot.
+- **Magától bezáruló program**: 5 percnél hosszabb Zwift-frissítésnél, vagy ha
+  a folyamatlista egyszer nem volt olvasható. Egyik esetben sem zár be többé.
+- **Túl sűrű lekérdezés (429)**: a várakozás 5 másodpercről 60-ra nő, és a
+  szerver `Retry-After` kérése is számít (legfeljebb 120 másodpercig).
+- **Ctrl+C a lekérdező ablakában** bejelentkezés közben hibakövetést írt ki.
+- **Bezárás után tovább futó program**: a Zwift Launcherre várakozás fél percig
+  életben tartotta. Kikapcsolt hangnál a bezárás nem vár a hang végére.
+- **BLE-szenzor kiesésekor és visszatérésekor** is szól a hang, ahogy ANT+-nál.
+- **Kézikönyvek** (`manual.odt`, `mukodes.odt`): öt táblázat utolsó oszlopa és
+  egy felsorolás nem látszott. Az elavult részek (firmware, jelszó tárolása,
+  leállítás, LED-jelzések) a mai működést írják le.
+
+Módosítva:
+
+- A csatlakozás a keresésben talált eszközt használja, így Windowson nem indul
+  egy második keresés.
+- ESP32 firmware 7.22.0 (`esp32_firmware/`), a teljes vázlat szimulátorával.
+  Részletek: `esp32_firmware/verhistory.md`.
+- A `build_exe.bat` figyelmeztet, ha a saját `settings.json` kerül a csomagba.
+- A CI a `claude/` ágakon is lefut. OneButton 2.6.2, `actions/checkout@v7`.
 
 ### Firmware 7.21.0
 

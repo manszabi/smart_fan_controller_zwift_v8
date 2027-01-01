@@ -291,6 +291,8 @@ class ANTPlusInputHandler:
             self._power_event_time = now
             self._put_power(watts)
         elif isinstance(data, HeartRateData):
+            if not data.heart_rate:
+                return  # no skin contact: no measurement
             self.hr_lastdata = now
             self._put_hr(data.heart_rate)
 

@@ -7,6 +7,7 @@ Hasznalat: python ota.py "01:23:45:67:89:ab" "FanController_OTA_debug.ino.bin" [
 
 import argparse
 import asyncio
+import hashlib
 import math
 import re
 import struct
@@ -47,6 +48,25 @@ MTU = 100
 PROGRESS_TIMEOUT = 30.0
 INSTALL_TIMEOUT = 90.0
 MAX_RETRIES = 5
+BOARDS = {5: "XIAO ESP32-C3", 13: "XIAO ESP32-C6"}  # esp_chip_id_t
+
+
+def check_image(image: bytes) -> str:
+    """The board an application image was built for, ValueError for any other file.
+
+    The controller would find out only after the whole file has been sent.
+    ota_diagnostic.py in the main folder explains the same checks in detail.
+    """
+    if image[:1] != b"\xe9" or image[0x20:0x24] != b"\x32\x54\xcd\xab":
+        raise ValueError("Ez nem alkalmazásfájl. A sima *.ino.bin kell, nem a bootloader vagy a merged.")
+    if len(image) > 0x150000:
+        raise ValueError("A fájl nem fér el az alkalmazás-partícióban.")
+    if hashlib.sha256(image[:-32]).digest() != image[-32:]:
+        raise ValueError("A fájl csonka vagy sérült.")
+    board = BOARDS.get(int.from_bytes(image[12:14], "little"))
+    if board is None:
+        raise ValueError("A fájl nem XIAO ESP32-C3-hoz vagy ESP32-C6-hoz készült.")
+    return board
 
 
 def normalized_address(address: str) -> str:
@@ -191,8 +211,7 @@ async def start_ota(
 ) -> bool:
     with open(file_name, "rb") as f:
         image = f.read()
-    if not image.startswith(b"\xe9") or len(image) > 0x150000:
-        raise ValueError("Érvénytelen vagy túl nagy alkalmazásfájl")
+    print(f"Alkalmazásfájl, {check_image(image)}, {len(image)} bájt")
     address = normalized_address(ble_address)
     device = None
     if debug:
@@ -268,7 +287,7 @@ def main(argv=None):
         except KeyboardInterrupt:
             return 130
         except Exception as exc:
-            print(f"BLE-keresési hiba ({type(exc).__name__}). Ellenőrizd a Bluetooth-adaptert.")
+            print(f"BLE-keresési hiba ({type(exc).__name__}: {exc}). Ellenőrizd a Bluetooth-adaptert.")
             return 1
     if not args.address or not args.file:
         ap.error("A feltöltéshez cím és fájl szükséges. Kereséshez használd a --scan kapcsolót.")
@@ -288,7 +307,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"OTA hiba ({type(exc).__name__})")
+        print(f"OTA hiba ({type(exc).__name__}): {exc}")
     print("OTA sikertelen vagy nincs visszaigazolás.")
     return 1
 

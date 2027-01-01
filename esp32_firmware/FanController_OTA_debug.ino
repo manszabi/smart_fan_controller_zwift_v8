@@ -77,8 +77,8 @@
 #endif
 
 // ===================== VERSION INFO =====================
-#define FIRMWARE_VERSION "7.21.0"
-#define FIRMWARE_DATE "2026-12-18"
+#define FIRMWARE_VERSION "7.22.0"
+#define FIRMWARE_DATE "2026-12-31"
 
 // ===================== PINS =====================
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
@@ -133,6 +133,7 @@ bool fanSenseSeen[3] = { false, false, false };      // láttunk-e már valaha L
 unsigned long fanSenseGraceUntil = 0;                // eddig nem értékelünk eltérést
 unsigned long fanMismatchSince[3] = { 0, 0, 0 };     // NOAC: mióta áll fenn az eltérés (0 = nincs)
 bool fanNoacWarned[3] = { false, false, false };     // NOAC: figyelmeztettünk-e már (ne spammeljen)
+bool fanNoacLogged[3] = { false, false, false };     // NOAC: relénként bootonként egy diag.log-bejegyzés (512 bájtos a napló)
 #endif                                               // FAN_SENSE_ENABLE
 
 // ===================== FS / OTA DEFINES =====================
@@ -250,6 +251,7 @@ const unsigned long FAILSAFE_TIMEOUT_MS = 10000;  // failsafe-ben ennyi LED-vill
 
 volatile bool zoneChanging = false;
 const unsigned long BLE_ZONE_TIMEOUT_MS = 720000;  // BLE elszállás után 12 perccel mindent lekapcsol, ha zóna aktív (biztonsági)
+const unsigned long BLE_AUTH_TIMEOUT_MS = 60000;   // [FIX-ESP-76] PIN nélküli kliens ennyi ideig foglalhatja az egyetlen kapcsolatot
 
 // ===================== FAN BLE UUIDs =====================
 #define SERVICE_UUID "0000ffe0-0000-1000-8000-00805f9b34fb"
@@ -320,9 +322,9 @@ int nvsLastSavedZone = -1;                       // amit utoljára NVS-be írtun
 int nvsLastSavedMain = -1;                       // [FIX-ESP-30] görgő NVS cache (-1 = nincs mentve)
 unsigned long zoneStableSince = 0;               // mikortól stabil a jelenlegi fokozat
 bool nvsZonePending = false;                     // van-e még nem mentett stabil fokozat
+unsigned long nvsPendingSince = 0;               // [FIX-ESP-72] mióta vár mentésre
 const unsigned long NVS_SAVE_STABLE_MS = 30000;  // 30 mp stabilitás után mentünk
-unsigned long lastNvsSaveTime = 0;               // mikor írtunk utoljára NVS-be
-const unsigned long NVS_FORCE_SAVE_MS = 300000;  // 5 perc → kényszerített mentés
+const unsigned long NVS_FORCE_SAVE_MS = 300000;  // 5 percnyi sűrű váltogatás → kényszerített mentés
 
 // ===================== BYPASS MODE (5 short press) =====================
 bool relaySenseBypass = false;  // új üzemmód flag
@@ -372,8 +374,9 @@ void handleBleCommand();
 void stateMachineStep();
 void normalMode();
 void saveZoneToNvsIfStable();  // [FIX-ESP-21]
-void zeroStateForFailsafe();   // [FIX-ESP-33] failsafe-állapot perzisztens nullázása
-void zeroStateForBypass();     // bypass módhoz
+void zeroStateForFailsafe();   // [FIX-ESP-33] kimenetek ki + failsafe-állapot perzisztens nullázása
+void forgetRelayState();       // [FIX-ESP-70] RTC+NVS: "görgő/fokozat volt-e aktív" nullázása
+static void enterFailsafe(const char* logLine);  // [FIX-ESP-73] kimenetek ki, majd napló
 void persistRelayStateOff();   // [FIX-ESP-56] NVS: "görgő/fokozat volt-e aktív" nullázása
 #if FAN_SENSE_ENABLE
 void monitorFanRelays();       // [FIX-ESP-29] H11AA1M kimenet-mintavétel + szűrés
@@ -1075,6 +1078,9 @@ void handleMultiClick() {
 
     manualZoneIndex = 0;
     setFanZone(0, SRC_BUTTON);
+    // [FIX-ESP-78] Innentől az appé az irányítás: a gomb 2 s-os elsőbbsége eldobná a gyorsan
+    // visszacsatlakozó app fokozatát, amit az csak a következő változáskor küldene újra.
+    activeSource = SRC_NONE;
 
     lastAdvertiseCheck = millis() - BLE_RESTART_DELAY;
     return;
@@ -1086,7 +1092,7 @@ void handleMultiClick() {
 
     bypassBlinkIndicator();
 
-    zeroStateForBypass();
+    forgetRelayState();
     disableRelays();  // [FIX-ESP-44] Defensive: ensure relays are OFF before restart
 
     ESP.restart();
@@ -1161,7 +1167,25 @@ static const char* resetReasonStr(esp_reset_reason_t r) {
     case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
     case ESP_RST_BROWNOUT: return "BROWNOUT";
     case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    case ESP_RST_EFUSE: return "EFUSE";
+    case ESP_RST_PWR_GLITCH: return "PWR_GLITCH";
+    case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
     default: return "UNKNOWN";
+  }
+}
+
+// Ezek után a reset után áll vissza a görgő és a fokozat (ha a reset előtt a görgő járt).
+static bool restoresAfter(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_BROWNOUT:
+    case ESP_RST_PWR_GLITCH:  // [FIX-ESP-71] tápfeszültség-tüske: a brownout rokona (a C3 ismeri)
+    case ESP_RST_UNKNOWN:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return true;
+    default: return false;
   }
 }
 
@@ -1595,11 +1619,7 @@ void setup() {
     // [FIX-ESP-56] Áramtalanítás utáni indulás = mindent OFF-ról kezdünk (gombra várunk).
     // A perzisztens "görgő/fokozat aktív volt" jelzés törlése, különben egy alvás közbeni
     // brownout boot-helyreállítása az NVS-ből visszakapcsolná a görgőt.
-    savedZone = 0;
-    savedZoneMagic = SAVED_ZONE_MAGIC;
-    savedMain = 0;
-    savedMainMagic = SAVED_MAIN_MAGIC;
-    persistRelayStateOff();
+    forgetRelayState();
 #if SERIAL_ENABLED
     Serial.flush();
 #endif
@@ -1628,7 +1648,7 @@ void setup() {
   nvsLastSavedMain = fanPrefs.getInt("main", -1);  // [FIX-ESP-30] görgő (-1 = nincs)
   fanPrefs.end();
 
-  if (lastBootResetReason == ESP_RST_BROWNOUT || lastBootResetReason == ESP_RST_UNKNOWN || lastBootResetReason == ESP_RST_INT_WDT || lastBootResetReason == ESP_RST_TASK_WDT || lastBootResetReason == ESP_RST_WDT) {
+  if (restoresAfter(lastBootResetReason)) {
 
     bool mainRtcValid = (savedMainMagic == SAVED_MAIN_MAGIC && (savedMain == 0 || savedMain == 1));
     bool mainNvsValid = (nvsLastSavedMain == 0 || nvsLastSavedMain == 1);
@@ -1654,7 +1674,7 @@ void setup() {
       snprintf(e, sizeof(e), "[boot] loop-break idle n=%d", errRestoreCount);
       diagLog(e);
     } else {
-      DBG("Boot after BROWNOUT/UNKNOWN/WDT, main was active → resuming");
+      DBG("Boot after BROWNOUT/PWR_GLITCH/UNKNOWN/WDT, main was active → resuming");
       enableRelays();
       activateMain();
       bool rtcValid = (savedZoneMagic == SAVED_ZONE_MAGIC && savedZone >= 0 && savedZone <= 3);
@@ -1673,12 +1693,16 @@ void setup() {
         restoreZone = 2;
         DBG("Both RTC and NVS invalid → defaulting to zone 2");
       }
-      setFanZone(restoreZone, SRC_BUTTON);
+      setFanZone(restoreZone);  // forrás nélkül: ne zárolja 2 s-ra a gyorsan visszacsatlakozó app parancsát
       // [FIX-ESP-40] Fan-relé azonnali bekapcsolása bootkor: a setFanZone csak indítja a váltást, a handleZoneChange RELAY_SWITCH_DELAY_MS után hat → kivárjuk, majd hívjuk
       delay(RELAY_SWITCH_DELAY_MS + 5);
       handleZoneChange();
     }
   }
+  // [FIX-ESP-70] Ha ez a boot nem indította újra a görgőt (hurok-megszakító, PANIC, USB-reset …),
+  // a resetet túlélt „aktív volt" jelzést is törölni kell. Eddig megmaradt, ezért egy későbbi
+  // brownout/WDT reset a rég álló görgőt magától elindította.
+  if (!mainActive) forgetRelayState();
 
   bleReady = startFanServer();
   if (!bleReady) {
@@ -1771,6 +1795,8 @@ void loop() {
   if (!otaIsRunning()) handleDiagRequest();
 
   if (!otaIsRunning()) saveZoneToNvsIfStable();
+
+  delay(1);  // a 20 ms-os ütemhez bőven elég sűrű; eddig a loop 100%-on pörgette a processzort
 }
 
 // ===================== STATE MACHINE =====================
@@ -1867,6 +1893,14 @@ void normalMode() {
     }
   }
 
+  // [FIX-ESP-76] Egyszerre egy kliens csatlakozhat: aki nem küld jó PIN-t, ne zárja ki az appot.
+  static OfflineTimer unauthorized;
+  if (unauthorized.expired(nowNormalMode, session.connected() && !session.ready(), BLE_AUTH_TIMEOUT_MS)) {
+    unauthorized.armed = false;  // sikertelen bontásnál a következő határidőnél újra
+    DBG("No AUTH in time → disconnect");
+    server.disconnect(session.peer());
+  }
+
   static OfflineTimer offline;
   if (offline.expired(nowNormalMode, !session.ready() && currentZone != 0 && !manualMode,
                       BLE_ZONE_TIMEOUT_MS)) {
@@ -1875,7 +1909,11 @@ void normalMode() {
     disableRelays();
   }
 
-  button.tick();
+  // [FIX-ESP-75] Az ébresztő gombnyomás nem parancs: a gomb az első elengedés után él.
+  // Eddig a hosszabban (kb. 1,5-3 s) nyomva tartott gomb elengedésekor a görgő is elindult.
+  static bool buttonReleased = false;
+  if (!buttonReleased) buttonReleased = digitalRead(BUTTON_PIN) == HIGH;
+  else button.tick();
   if (sleepAfterVerification) return;
   handleLEDs(nowNormalMode);
   handleZoneChange();
@@ -1891,10 +1929,7 @@ void normalMode() {
     if (f2 == LOW) n += snprintf(e + n, sizeof(e) - n, " 2");
     if (f3 == LOW) n += snprintf(e + n, sizeof(e) - n, " 3");
     snprintf(e + n, sizeof(e) - n, " ACTIVE ST zone=%d", currentZone);
-    DBG_VLN(e);
-    if (!diagStreaming) diagLog(e);
-    zeroStateForFailsafe();  // [FIX-ESP-33] nullázás MÉG a STATE_FAILSAFE előtt
-    currentState = STATE_FAILSAFE;
+    enterFailsafe(e);
     return;
   }
 
@@ -1920,10 +1955,18 @@ void persistRelayStateOff() {
   fanPrefs.end();
   nvsLastSavedZone = 0;
   nvsLastSavedMain = 0;
-  lastNvsSaveTime = millis();
+}
+
+// Minden relé elengedése és a tápengedély lekapcsolása, várakozás nélkül (hibaág).
+static void cutOutputs() {
+  fanRelaysOff();
+  digitalWrite(RELAY_MAIN, HIGH);
+  digitalWrite(RELAY_EN, LOW);
+  relaysEnabled = false;  // [FIX-ESP-60] a tápengedély fizikailag LOW → a flag se maradjon true
 }
 
 void zeroStateForFailsafe() {
+  cutOutputs();
   portENTER_CRITICAL(&zoneMux);
   currentZone = 0;
   pendingZone = 0;
@@ -1940,8 +1983,16 @@ void zeroStateForFailsafe() {
   persistRelayStateOff();
 }
 
-void zeroStateForBypass() {
+// [FIX-ESP-73] Relé-hiba: előbb a kimenetek, csak utána a flash. Eddig fordítva volt: a görgő és a
+// ventilátor a napló és az NVS kiírása alatt még ment.
+static void enterFailsafe(const char* logLine) {
+  zeroStateForFailsafe();  // [FIX-ESP-33] nullázás MÉG a STATE_FAILSAFE előtt
+  currentState = STATE_FAILSAFE;
+  DBG_VLN(logLine);
+  diagLog(logLine);
+}
 
+void forgetRelayState() {
   savedZone = 0;
   savedZoneMagic = SAVED_ZONE_MAGIC;
   savedMain = 0;
@@ -1959,10 +2010,7 @@ void failSafeMode() {
     DBG("FAILSAFE entry → main+fan state zeroed (RTC+NVS)");
   }
 
-  fanRelaysOff();
-  digitalWrite(RELAY_MAIN, HIGH);
-  digitalWrite(RELAY_EN, LOW);
-  relaysEnabled = false;  // [FIX-ESP-60] a tápengedély fizikailag LOW → a flag se maradjon true
+  cutOutputs();
 
   unsigned long nowfailSafeMode = millis();
 
@@ -2145,6 +2193,7 @@ void handleZoneChange() {
 #endif
 
   zoneStableSince = nowhandleZoneChange;
+  if (!nvsZonePending) nvsPendingSince = nowhandleZoneChange;
   nvsZonePending = true;
 
   switch (localPendingZone) {
@@ -2164,12 +2213,17 @@ void saveZoneToNvsIfStable() {
   portEXIT_CRITICAL(&zoneMux);
   int mainNow = mainActive ? 1 : 0;  // bool, atomi olvasás
 
+  // [FIX-ESP-72] Az 5 perces kényszerített mentés a VÁRAKOZÁS kezdetétől számít. Eddig az utolsó
+  // írástól számolt, így 5 perc egyenletes tekerés után minden váltás azonnal, épp a relé
+  // kapcsolásakor írt a flashbe — amit a 30 s-os késleltetésnek el kellene kerülnie.
   bool stableSave = nvsZonePending && (now - zoneStableSince >= NVS_SAVE_STABLE_MS);
-  bool forceSave = (now - lastNvsSaveTime >= NVS_FORCE_SAVE_MS) && (z != nvsLastSavedZone);
-  if (stableSave) nvsZonePending = false;  // a stabil-pending elintézve, nem pörgünk rá
-
-  bool zoneNeedsWrite = (stableSave || forceSave) && (z != nvsLastSavedZone);
+  bool forceSave = nvsZonePending && (now - nvsPendingSince >= NVS_FORCE_SAVE_MS);
   bool mainNeedsWrite = (mainNow != nvsLastSavedMain);
+  if (stableSave || forceSave) nvsZonePending = false;  // elintézve, nem pörgünk rá
+
+  // A görgő állapotával együtt a fokozat is kiíródik, hogy a kettő összetartozzon: különben az
+  // újra bekapcsolt görgő mellett a korábbi fokozat maradna az NVS-ben.
+  bool zoneNeedsWrite = (stableSave || forceSave || mainNeedsWrite) && (z != nvsLastSavedZone);
 
   if (!zoneNeedsWrite && !mainNeedsWrite) return;
 
@@ -2177,7 +2231,6 @@ void saveZoneToNvsIfStable() {
   if (zoneNeedsWrite) {
     fanPrefs.putInt("zone", z);
     nvsLastSavedZone = z;
-    lastNvsSaveTime = now;
   }
   if (mainNeedsWrite) {
     fanPrefs.putInt("main", mainNow);
@@ -2188,7 +2241,7 @@ void saveZoneToNvsIfStable() {
   if (zoneNeedsWrite) {
     DBG_P("NVS zone saved: ");
     DBG_V(z);
-    DBG_VLN((forceSave && !stableSave) ? " (force 5min)" : " (stable 30s)");
+    DBG_VLN(stableSave ? " (stable 30s)" : forceSave ? " (force 5min)" : " (with main)");
   }
   if (mainNeedsWrite) {
     DBG_P("NVS main saved: ");
@@ -2253,6 +2306,18 @@ void checkFanRelayMismatch() {
 
   bool inGrace = ((long)(fanSenseGraceUntil - now) > 0);
 
+#if FAN_SENSE_FAILSAFE_ON_STUCK && !FAN_SENSE_AC_MEANS_ENGAGED
+  // [FIX-ESP-74] Bontó-érintkezős bekötésnél a kikapcsolt fokozatok bontóján AC-nak kell lennie. Ha
+  // egyiken sincs, akkor nem egy relé ragadt be, hanem a hálózat, a biztosíték vagy a fő relé
+  // esett ki. A reakció ugyanaz, de a napló eddig a hibátlan 1. relét nevezte meg („1 STUCK").
+  if (!inGrace && fanRelayEngaged[0] && fanRelayEngaged[1] && fanRelayEngaged[2]) {
+    char e[48];
+    snprintf(e, sizeof(e), "[relay] no AC (mains/main relay) zone=%d", currentZone);
+    enterFailsafe(e);
+    return;
+  }
+#endif
+
   for (int i = 0; i < 3; i++) {
     bool expectedEngaged = relaysEnabled && (currentZone == (i + 1));
     bool engaged = fanRelayEngaged[i];  // TRUE = a relé behúzva (NC-érzékelés)
@@ -2264,11 +2329,7 @@ void checkFanRelayMismatch() {
     if (stuck && !inGrace) {
       char e[48];
       snprintf(e, sizeof(e), "[relay] %d STUCK zone=%d", i + 1, currentZone);
-      DBG_VLN(e);
-      if (!diagStreaming) diagLog(e);
-
-      zeroStateForFailsafe();  // [FIX-ESP-33] nullázás MÉG a STATE_FAILSAFE előtt
-      currentState = STATE_FAILSAFE;
+      enterFailsafe(e);
       return;
     }
 #endif
@@ -2282,6 +2343,12 @@ void checkFanRelayMismatch() {
         DBG(" zona ON, de a rele nincs behuzva (nincs NC-visszajelzes) - tovabb fut");
 
         fanNoacWarned[i] = true;  // egyszer figyelmeztetünk, amíg fennáll
+        if (!fanNoacLogged[i] && !diagStreaming) {  // [FIX-ESP-77] a dokumentált diag.log-bejegyzés hiányzott
+          char e[48];
+          snprintf(e, sizeof(e), "[relay] %d NOAC zone=%d", i + 1, currentZone);
+          diagLog(e);
+          fanNoacLogged[i] = true;
+        }
       }
     } else {
       fanMismatchSince[i] = 0;
@@ -2294,6 +2361,20 @@ void checkFanRelayMismatch() {
 
 // ===================== MAIN CONTROL =====================
 void activateMain() {
+  // [FIX-ESP-69] Az enableRelays() mindhárom fokozat-relét elengedi. A még álló görgőnél kért fokozatot
+  // (app vagy dupla kattintás) ezért itt újra be kell húzni, a szokásos váltási úton: eddig a görgő
+  // elindult, a ventilátor viszont a KÖVETKEZŐ fokozatváltásig állt, mert az azonos fokozat
+  // „Zone already set".
+  if (!mainActive) {
+    portENTER_CRITICAL(&zoneMux);
+    if (currentZone != 0 && !zoneChangeInProgress) {
+      pendingZone = currentZone;
+      zoneChangeStart = millis();
+      zoneChanging = true;
+      zoneChangeInProgress = true;
+    }
+    portEXIT_CRITICAL(&zoneMux);
+  }
   digitalWrite(RELAY_MAIN, LOW);
   mainActive = true;
   savedMain = 1;
@@ -2435,10 +2516,7 @@ void relayBootTest() {
   if (totalSamples > 0 && acHits > totalSamples / 10) {  // [FIX-ESP-43] arányos küszöb: >10% hit → beragadt MAIN
     char e[64];
     snprintf(e, sizeof(e), "[relay] main stuck! hits=%d/%d", acHits, totalSamples);
-    DBG_VLN(e);
-    diagLog(e);
-    zeroStateForFailsafe();  // beragadt MAIN → failsafe (mint a relé-mismatchnél)
-    currentState = STATE_FAILSAFE;
+    enterFailsafe(e);  // beragadt MAIN → failsafe (mint a relé-mismatchnél)
   }
 #endif
   DBG("Relay boot-test: done");

@@ -396,6 +396,9 @@ def _clear_stale_display(
         )
 
 
+# A task that ran this long without an error starts its retries from zero
+TASK_HEALTHY_S: float = 300.0
+
 # Fan hold on a full data dropout (Auto mode): the fan stays on its last
 # level for this long after the last data, then stops (LEVEL:0) as a safety
 # net. Closing the program / exiting Zwift stops it earlier, as before.
@@ -566,7 +569,9 @@ async def _guarded_task(
 
     When max_retries > 0 and a coro_factory is given, the task restarts
     automatically with exponential backoff (retry_delay * 2^attempt,
-    capped at 60 s).
+    capped at 60 s). The retries are meant for one persistent fault, so the
+    count starts over once the task has run for TASK_HEALTHY_S – unrelated
+    errors hours apart used to add up and stop it for good.
 
     Args:
         coro: The coroutine to run (for the first run).
@@ -580,6 +585,7 @@ async def _guarded_task(
     attempt = 0
     current_coro = coro
     while True:
+        started = time.monotonic()
         try:
             await current_coro
             if critical:
@@ -588,6 +594,8 @@ async def _guarded_task(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if time.monotonic() - started >= TASK_HEALTHY_S:
+                attempt = 0
             attempt += 1
             if coro_factory is not None and attempt <= max_retries:
                 delay = min(retry_delay * (2 ** (attempt - 1)), 60.0)
@@ -604,4 +612,8 @@ async def _guarded_task(
                 )
                 if critical:
                     raise
+                user_logger.warning(
+                    f"⚠ Leállt egy részegység ({name}): {exc}. Az újraindításához "
+                    f"zárd be, majd indítsd el a programot."
+                )
                 return

@@ -56,7 +56,10 @@ A készlet felépítése:
 | Fájl | Tartalom |
 |---|---|
 | `tests/test_review.py` | Hitelesítés, leállítás, ANT+ nyomaték, időzítés, sérült adatok, világváltás, mentés két folyamatból és Windows-jogosultságok |
-| `esp32_firmware/tests/` | Szimulált OTA-küldés és C++ időzítés. A C++ próbához g++ szükséges. |
+| `tests/test_windows_robustness.py` | Kódolás, konzolbezárás, a Zwift-segéd újraindítása, indítóablakra várás, a Windows által megszakított BLE-műveletek, ANT+ 0 W és 0 bpm |
+| `tests/test_zwift_helper_process.py` | A Zwift-segéd bejelentkezése, jelszótárolása, kilépési kódjai és a Job Object |
+| `tests/test_failure_modes.py` | Hibás vagy zárolt fájlok, elgépelt kulcsok, sérült válaszok |
+| `esp32_firmware/tests/` | OTA-küldés, PC-s eszközök, C++ időzítés és a teljes vázlat szimulátora. A C++ próbákhoz g++ szükséges, a szimulátor csak Linuxon fut. |
 | `tests/test_core.py` | Domain-logika (zónák, cooldown, átlagolás), config-validáció, logging, BLE fan reconnect forgatókönyvek |
 | `tests/test_pipeline.py` | A teljes async adatsík (minta → zóna parancs → dropout), UDP fogadó, protobuf dekóder, backoff |
 | `tests/test_manual_mode.py` | Manuális mód (Auto/Manual, kézi zóna, végponttól végpontig) és a kiesett forrás egységes kijelzés-törlése |
@@ -70,7 +73,9 @@ stubok között szerepel-e a szükséges név (különben a headless CI törik).
 
 ### CI (GitHub Actions)
 
-A `.github/workflows/tests.yml` minden push/PR esetén négy jobot futtat:
+A `.github/workflows/tests.yml` minden PR-nél, valamint a `main` és a `claude/`
+ágak pushánál négy jobot futtat. A `firmware.yml` ugyanekkor lefordítja a firmware-t
+mindkét lapkára, és összeveti a másolatot a firmware-repóval.
 
 | Job | Mit fed le |
 |---|---|

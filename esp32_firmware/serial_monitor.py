@@ -2,11 +2,16 @@
 """Simple serial port monitor for debugging."""
 
 import codecs
-import serial
-import serial.tools.list_ports
+import sys
 import threading
 import time
 from datetime import datetime
+
+try:
+    import serial
+    import serial.tools.list_ports
+except ModuleNotFoundError:
+    sys.exit("Hiányzik a pyserial. Telepítés: python -m pip install pyserial")
 
 
 class SerialMonitor:
@@ -41,7 +46,7 @@ class SerialMonitor:
             print(f"  {i}: {port.device} - {port.description}")
         return ports
 
-    def _open_port(self):
+    def _open_port(self, quiet=False):
         """Open (or reopen) the serial port only — does not touch the rx thread."""
         try:
             self.ser = serial.Serial(
@@ -55,7 +60,8 @@ class SerialMonitor:
             print(f"\n✓ Csatlakozva: {self.port} @ {self.baudrate} baud")
             return True
         except serial.SerialException as e:
-            print(f"✗ Hiba a csatlakozásnál: {e}")
+            if not quiet:
+                print(f"✗ Hiba a csatlakozásnál: {e}")
             return False
 
     def connect(self):
@@ -78,42 +84,29 @@ class SerialMonitor:
         """
         # Incremental: a multi-byte character may be split between two reads
         decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
+        pending = ""  # a line may also arrive in pieces
         while self.running:
             try:
-                if self.ser and self.ser.is_open:
-                    if self.ser.in_waiting:
-                        data = self.ser.read(self.ser.in_waiting)
-                        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-
-                        # Non-UTF-8 bytes are shown as \xNN
-                        text = decoder.decode(data)
-                        if text:
-                            print(f"[{timestamp}] RX: {text.rstrip()}")
-                    else:
-                        time.sleep(0.01)
-                else:
-                    # Connection lost, try to reconnect
-                    if self.auto_reconnect and self.running:
-                        print(f"\n⚠ Kapcsolat megszakadt. Újracsatlakozás {self.reconnect_delay}s múlva...")
-                        time.sleep(self.reconnect_delay)
-                        if self._open_port():
-                            print("✓ Újracsatlakozva!")
-                    else:
-                        break
-            except serial.SerialException as e:
-                if self.running:
-                    if self.auto_reconnect:
-                        print(f"\n⚠ Soros hiba: {e}. Újracsatlakozás {self.reconnect_delay}s múlva...")
-                        time.sleep(self.reconnect_delay)
-                        if self._open_port():
-                            print("✓ Újracsatlakozva!")
-                    else:
-                        print(f"Olvasási hiba: {e}")
-                        break
-            except Exception as e:
-                if self.running:
-                    print(f"Hiba: {e}")
-                time.sleep(0.1)
+                data = self.ser.read(self.ser.in_waiting or 1)
+            except (OSError, TypeError, ValueError) as e:  # unplugged, or closed by close()
+                if not self.running:
+                    break
+                print(f"\n⚠ Kapcsolat megszakadt: {e}")
+                if not self.auto_reconnect:
+                    break
+                print("Újracsatlakozás, amint a port elérhető...")
+                # The old handle must be released first, Windows refuses to open the port otherwise.
+                self.ser.close()
+                while self.running and not self._open_port(quiet=True):
+                    time.sleep(self.reconnect_delay)
+                continue
+            # Non-UTF-8 bytes are shown as \xNN
+            *lines, pending = (pending + decoder.decode(data)).split("\n")
+            if not data and pending:  # silence: show the unfinished line too
+                lines, pending = [pending], ""
+            for line in lines:
+                timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                print(f"[{timestamp}] RX: {line.rstrip()}")
 
     def send(self, data):
         """Send data to serial port."""
@@ -190,55 +183,29 @@ class SerialMonitor:
 
 def main():
     """Main function."""
+    sys.stdout.reconfigure(errors="replace")  # ✓/⚠ redirected to a file on Windows
     print("=== Soros Port Monitor (Auto-reconnect) ===")
 
     monitor = SerialMonitor(auto_reconnect=True)
+    monitor.port = monitor.find_arduino_port()
+    if monitor.port:
+        print(f"\n✓ Arduino detektálva: {monitor.port}")
+        if input("Ezt a portot szeretnéd használni? (I/n): ").strip().lower() == "n":
+            monitor.port = None
+    else:
+        print("\nArduino nem található.")
 
-    # Try to auto-detect Arduino port
-    arduino_port = monitor.find_arduino_port()
-    if arduino_port:
-        print(f"\n✓ Arduino detektálva: {arduino_port}")
-        monitor.port = arduino_port
-        use_auto = input("Ezt a portot szeretnéd használni? (I/n): ").strip().lower()
-        if use_auto != 'n':
-            # Optional: select baudrate
-            baudrate_str = input("Baud rate (alapértelmezett: 115200): ").strip()
-            if baudrate_str:
-                try:
-                    monitor.baudrate = int(baudrate_str)
-                except ValueError:
-                    print("Alapértelmezett érték használva: 115200")
-
-            # Connect
-            if not monitor.connect():
-                return
-
-            # Interactive mode
-            try:
-                monitor.interactive_mode()
-            except KeyboardInterrupt:
-                print("\nMegszakítva.")
-            finally:
-                monitor.close()
+    if not monitor.port:
+        ports = monitor.list_ports()
+        if not ports:
             return
+        while not monitor.port:
+            choice = input("\nA port sorszáma (Enter: 0): ").strip() or "0"
+            if choice.isdecimal() and int(choice) < len(ports):
+                monitor.port = ports[int(choice)].device
+            else:
+                print("Érvénytelen választás!")
 
-    # Manual port selection
-    print("\nArduino nem található. Kézi kiválasztás:")
-    ports = monitor.list_ports()
-    if not ports:
-        return
-
-    while True:
-        try:
-            choice = input("\nVálassz port indexet (vagy Enter az 1. porthoz): ").strip()
-            idx = int(choice) if choice else 0
-            if 0 <= idx < len(ports):
-                monitor.port = ports[idx].device
-                break
-        except (ValueError, IndexError):
-            print("Érvénytelen választás!")
-
-    # Optional: select baudrate
     baudrate_str = input("Baud rate (alapértelmezett: 115200): ").strip()
     if baudrate_str:
         try:
@@ -246,18 +213,15 @@ def main():
         except ValueError:
             print("Alapértelmezett érték használva: 115200")
 
-    # Connect
-    if not monitor.connect():
-        return
-
-    # Interactive mode
-    try:
-        monitor.interactive_mode()
-    except KeyboardInterrupt:
-        print("\nMegszakítva.")
-    finally:
-        monitor.close()
+    if monitor.connect():
+        try:
+            monitor.interactive_mode()
+        finally:
+            monitor.close()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        print("\nMegszakítva.")

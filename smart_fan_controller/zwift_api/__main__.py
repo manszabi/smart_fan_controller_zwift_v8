@@ -35,6 +35,12 @@ from smart_fan_controller.config.loader import save_zwift_api_credentials
 from smart_fan_controller.config.schemas import MIN_ZWIFT_POLL_INTERVAL
 from smart_fan_controller.credstore import read_password, target_name, write_password
 from smart_fan_controller.earlylog import make_console_lossy
+from smart_fan_controller.exitcodes import (
+    EXIT_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_NETWORK,
+    EXIT_ZWIFT_GONE,
+)
 
 from . import logsetup
 from .api import ZwiftAPIClient, ZwiftAuth
@@ -52,7 +58,7 @@ _T = TypeVar("_T")
 # Login / profile attempts on a transient error (~4.5 minutes in total)
 STARTUP_ATTEMPTS = 12
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 
 def _is_transient(exc: Exception) -> bool:
@@ -60,17 +66,19 @@ def _is_transient(exc: Exception) -> bool:
     if isinstance(exc, requests.exceptions.HTTPError):
         status = exc.response.status_code if exc.response is not None else 0
         return status == 429 or status >= 500
-    return isinstance(
-        exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
-    )
+    return isinstance(exc, (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+        requests.exceptions.ChunkedEncodingError,  # cut off mid-answer
+    ))
 
 
 def _retry_transient(func: Callable[[], _T]) -> _T:
     """Call *func*, retrying the transient network errors with a backoff.
 
-    The main app starts this process only once: giving up on the first
-    failure (PC just woke up, Wi-Fi not connected yet) meant no Zwift data
-    for the whole ride. Any other error (bad password) is raised at once.
+    Giving up on the first failure (PC just woke up, Wi-Fi not connected
+    yet) would only cost a restart of the process. Any other error (bad
+    password) is raised at once.
     """
     attempt = 1
     while True:
@@ -220,6 +228,16 @@ def store_credentials(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the helper process and return its exit code (see exitcodes.py)."""
+    try:
+        return _run(argv)
+    except KeyboardInterrupt:
+        # At any point – also while waiting for the login to succeed
+        log.info("Leállítás / Stopping …")
+        return EXIT_INTERRUPTED
+
+
+def _run(argv: list[str] | None) -> int:
     make_console_lossy()
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -274,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     username, password, save_login = resolve_credentials(args, cfg)
     if not username or not password:
         # resolve_credentials already logged the cause – clean exit.
-        return 1
+        return EXIT_ERROR
 
     auth = ZwiftAuth(username, password, debug=args.debug)
     log.info("Bejelentkezés folyamatban / Logging in …")
@@ -282,6 +300,9 @@ def main(argv: list[str] | None = None) -> int:
         _retry_transient(auth.login)
     except requests.exceptions.HTTPError as exc:
         log.error(f"❌ Bejelentkezés sikertelen / Login failed: {exc}")
+        if _is_transient(exc):
+            auth.close()
+            return EXIT_NETWORK
         if not save_login and password == read_password(username):
             log.error(
                 "   A Hitelesítőadat-kezelőben tárolt jelszóval próbáltam "
@@ -289,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                 "írd az újat a settings.json 'zwift_api' → password mezőjébe."
             )
         auth.close()
-        return 1
+        return EXIT_ERROR
     except (requests.RequestException, ValueError) as exc:
         # RequestException also covers the ConnectionError/Timeout/
         # JSONDecodeError cases (e.g. a captive portal serving HTML with
@@ -297,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         # message instead of a traceback.
         log.error(f"❌ Bejelentkezési hiba / Login error: {exc}")
         auth.close()
-        return 1
+        return EXIT_NETWORK if _is_transient(exc) else EXIT_ERROR
     if save_login:
         store_credentials(settings_path, cfg, username, password)
 
@@ -309,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error(f"❌ Profil lekérése sikertelen / Failed to fetch profile: {exc}")
         client.close()
         auth.close()
-        return 1
+        return EXIT_NETWORK if _is_transient(exc) else EXIT_ERROR
 
     try:
         rider_id = int(profile["id"])
@@ -319,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("❌ Rider ID nem található a profilban / Rider ID not found in profile")
         client.close()
         auth.close()
-        return 1
+        return EXIT_ERROR
 
     log.info(f"✅ Rider ID: {rider_id}")
     log.info(
@@ -342,18 +363,13 @@ def main(argv: list[str] | None = None) -> int:
             poll_interval=poll_interval,
             debug=args.debug,
         )
-    except KeyboardInterrupt:
-        log.info("Leállítás / Stopping …")
-        # Not 0: that means "Zwift is not running" to the main app, which
-        # would restart the process – this stop was deliberate.
-        return 130
     finally:
         stop_event.set()
         broadcaster.close()
         client.close()
         auth.close()
 
-    return 0
+    return EXIT_ZWIFT_GONE
 
 
 if __name__ == "__main__":

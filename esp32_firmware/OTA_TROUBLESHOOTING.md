@@ -44,17 +44,13 @@ Az Arduino IDE / arduino-cli export ezeket állítja elő:
 
 ## Ellenőrzés a feltöltés előtt (PC-n)
 
-Az első byte-ot bármilyen hexnézővel megnézheted:
 ```bash
-# Linux/macOS:
-xxd FanController_OTA_debug.ino.bin | head -1
-# Az első két karakter "e9" legyen, pl.:  00000000: e900 0210 ...
-
-# vagy:
-od -An -tx1 -N1 FanController_OTA_debug.ino.bin
-# kimenet:  e9
+python3 ota_diagnostic.py FanController_OTA_debug.ino.bin
 ```
-Ha nem `e9`-cel kezdődik, rossz fájlt választottál.
+
+A 0xE9 kezdőbájt önmagában nem elég, a bootloader és a merged fájl is ezzel kezdődik. A
+szkript a fejlécet, a lap típusát, az ellenőrzőösszeget és a méretet is megnézi. A
+`sender/ota.py` ugyanezt feltöltés előtt magától is megteszi (v7.22.0).
 
 ## Firmware-oldali védelem (v7.6.4, FIX-ESP-16)
 
@@ -92,7 +88,7 @@ látszik és működik, de **OTA szolgáltatás nincs** (a küldő nem találja)
 
 1. **Frissítsd a firmware-t v7.6.4-re** USB-n (ez tartalmazza a magic-check-et).
    - Mivel az OTA jelenleg elhasal, ezt az egyszeri lépést USB-soros feltöltéssel kell.
-2. **A PC-n ellenőrizd** a feltölteni kívánt `*.ino.bin` első byte-ját (`e9`).
+2. **A PC-n ellenőrizd** a feltölteni kívánt `*.ino.bin` fájlt (`ota_diagnostic.py`).
 3. **Indítsd újra az OTA-t** a helyes `*.ino.bin`-nel.
 4. Ha még mindig elhasal: kérd le a diag naplót (`python3 diag_client.py`) –
    a `[ota] bad magic=0x..` megmutatja, mi érkezett valójában a fájl elejére
@@ -115,6 +111,6 @@ Error string: ...
 > **Megjegyzés a soros kimenetről (v7.13.0-tól):** ez a `performUpdate()`-log a
 > `DEBUG` csatornán megy. A `Serial` **csak akkor** indul el (`Serial.begin`), ha a
 > forrás elején a `DEBUG`, `OTA_DEBUG` vagy `BOOT_DIAG` valamelyike `1` (alapból
-> `DEBUG=1`). A per-csomag OTA-részletekhez (`FS write…`, `0xFC part…`) az
+> mindhárom `0`). A per-csomag OTA-részletekhez (`FS write…`, `0xFC part…`) az
 > `OTA_DEBUG=1` is kell. Ha mindhárom `0`, **nincs soros kimenet** — ekkor a hibát a
 > BLE-válaszból (`ERR: …`) és a `diag.log`-ból (`DIAG?`) lehet kiolvasni.

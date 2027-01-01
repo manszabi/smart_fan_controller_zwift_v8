@@ -12,7 +12,7 @@ import uuid
 import pytest
 import requests
 
-from smart_fan_controller import credstore, procjob
+from smart_fan_controller import credstore, exitcodes, procjob
 from smart_fan_controller.zwift_api import __main__ as poller
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +28,7 @@ class TestCredentialFlow:
         self.store: dict[str, str] = {}
         self.store_works = True
         self.accepted = "good"
+        self.login_error: BaseException | None = None
         self.profile: object = {}
         self.tried: list[tuple[str, str]] = []
         self.errors: list[str] = []
@@ -44,6 +45,8 @@ class TestCredentialFlow:
                 self.ok = password == test.accepted
 
             def login(self):
+                if test.login_error is not None:
+                    raise test.login_error
                 if not self.ok:
                     resp = requests.Response()
                     resp.status_code = 401
@@ -57,6 +60,8 @@ class TestCredentialFlow:
                 pass
 
             def get_profile(self):
+                if isinstance(test.profile, Exception):
+                    raise test.profile
                 return test.profile  # nincs rider ID: main() itt kilép
 
             def close(self):
@@ -74,13 +79,13 @@ class TestCredentialFlow:
         # A teszt ne álljon meg a jelszóbekérésnél
         monkeypatch.setattr(sys, "stdin", None)
 
-    def _run(self, username="u", password="", extra=()):
+    def _run(self, username="u", password="", extra=(), code=exitcodes.EXIT_ERROR):
         self.path.write_text(json.dumps({
             "global_settings": {"logging": False},
             "power_zones": {"ftp": 321},
             "zwift_api": {"username": username, "password": password},
         }), encoding="utf-8")
-        assert poller.main(["--settings", str(self.path), *extra]) == 1
+        assert poller.main(["--settings", str(self.path), *extra]) == code
         data = json.loads(self.path.read_text(encoding="utf-8"))
         assert data["power_zones"]["ftp"] == 321
         return data["zwift_api"]["username"], data["zwift_api"]["password"]
@@ -127,6 +132,34 @@ class TestCredentialFlow:
         self.profile = profile
         self._run(password="good")
         assert any("Rider ID" in e for e in self.errors)
+
+    @pytest.mark.parametrize("error", [
+        requests.exceptions.ConnectionError("nincs internet"),
+        requests.exceptions.ReadTimeout(),
+        requests.exceptions.ChunkedEncodingError(),
+    ])
+    def test_network_error_asks_for_a_restart(self, monkeypatch, error):
+        """A főprogram a kilépési kódból tudja, hogy érdemes újraindítania."""
+        monkeypatch.setattr(poller, "STARTUP_ATTEMPTS", 1)
+        self.login_error = error
+        assert self._run(password="good", code=exitcodes.EXIT_NETWORK) == ("u", "good")
+        assert self.store == {}   # sikertelen belépésnél nem mentünk jelszót
+
+        self.login_error, self.profile = None, error
+        self._run(password="good", code=exitcodes.EXIT_NETWORK)
+
+    def test_server_error_asks_for_a_restart(self, monkeypatch):
+        monkeypatch.setattr(poller, "STARTUP_ATTEMPTS", 1)
+        resp = requests.Response()
+        resp.status_code = 503
+        self.login_error = requests.exceptions.HTTPError(response=resp)
+        self.store["u"] = "good"
+        self._run(code=exitcodes.EXIT_NETWORK)
+        assert not any("Hitelesítőadat-kezelő" in e for e in self.errors)
+
+    def test_ctrl_c_during_login_is_a_clean_stop(self):
+        self.login_error = KeyboardInterrupt()
+        self._run(password="good", code=exitcodes.EXIT_INTERRUPTED)
 
     def test_missing_password_exits_cleanly(self):
         self._run()

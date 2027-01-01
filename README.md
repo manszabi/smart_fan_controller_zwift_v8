@@ -257,7 +257,7 @@ main()
 
 A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed Studio Xiao ESP32-C3/C6**) az [`esp32_firmware/`](esp32_firmware/) könyvtárban található – a kanonikus forrása a külön [manszabi/FanController_OTA_debug](https://github.com/manszabi/FanController_OTA_debug) repó (a két példányt szinkronban kell tartani; magyarázat: `esp32_firmware/BEVEZETO.md`). A Python program ezzel kommunikál BLE-n keresztül; az alábbi paraméterek a kompatibilitáshoz szükségesek.
 
-**Firmware v7.21.0** – főbb jellemzők:
+**Firmware v7.22.0** – főbb jellemzők:
 
 | Paraméter | Érték |
 |-----------|-------|
@@ -266,6 +266,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | Characteristic UUID | `0000ffe1-0000-1000-8000-00805f9b34fb` |
 | Alapértelmezett PIN | `123456` |
 | Parancsformátum | `AUTH:<pin>`, `ROLLER:0/1`, `LEVEL:0` – `LEVEL:3`, `DIAG?`, `DIAGCLR` |
+| PIN-azonosítás | csatlakozás után 60 másodpercen belül, különben a vezérlő bont |
 | Deep sleep timeout | 1 óra inaktivitás után |
 | BLE zóna timeout | 12 perc hitelesített BLE-kapcsolat nélkül, aktív automatikus fokozatnál, visszaállítás után is. Kézi módban és csak a görgő használatakor nem indul el. |
 | OTA frissítés | BLE-n, CRC32-vel + health-checkkel (`esp32_firmware/sender/ota.py`) |
@@ -279,7 +280,7 @@ A BLE ventilátor vezérlő firmware-je (`FanController_OTA_debug.ino`, **Seeed 
 | 2 | 66% | FAN2 |
 | 3 | 100% | FAN3 |
 
-A [fordítási útmutató](esp32_firmware/README.md#fordítás-build) ESP32 Arduino core 4.0.0 és OneButton 2.6.1 verziót használ. Telepítéskor állíts be egyező, egyedi PIN-t a firmware-ben, a `ble_fan.pin_code` mezőben és a diagnosztikai, illetve OTA-eszközökben. A gyári PIN nyilvános.
+A [fordítási útmutató](esp32_firmware/README.md#fordítás-build) ESP32 Arduino core 4.0.0 és OneButton 2.6.2 verziót használ. Telepítéskor állíts be egyező, egyedi PIN-t a firmware-ben, a `ble_fan.pin_code` mezőben és a diagnosztikai, illetve OTA-eszközökben. A gyári PIN nyilvános.
 
 ## Leállítás
 
@@ -295,6 +296,8 @@ A zónavezérlő, a kiesésfigyelő vagy az aktív teljesítmény- és pulzusfel
 | Minden beállítás váratlanul alapértelmezett | A `settings.json` szintaxis- vagy típushibás. A program a hibás fájlt `settings.json.incorrect` néven félreteszi – javítsd ki (a log megadja a sort/oszlopot), és nevezd vissza. |
 | Egy beállításod „nem érvényesül" | Elgépelt szekció- vagy mezőnév. A program a logban ⚠-tel jelzi az ismeretlen szekciókat és az érvénytelen értékeket. |
 | Zwift login hiba a polling ablakban | A hibaüzenet megadja az okot (pl. „Invalid user credentials" = rossz jelszó). A hitelesítés a `settings.json` `zwift_api` szekciójából, a Windows Hitelesítőadat-kezelőből vagy a `ZWIFT_USERNAME`/`ZWIFT_PASSWORD` környezeti változókból jön. Ha megváltozott a Zwift jelszavad, írd az újat a `settings.json` `password` mezőjébe. |
+| A HUD „PIN FAIL”-t mutat | A `ble_fan.pin_code` hibás vagy hiányzik (`null`), a vezérlő pedig PIN-t kér. Javítsd a `settings.json`-ban, és indítsd újra a programot. |
+| Sprintnél a watt és a ventilátor nem követi a teljesítményt | A `power_zones.max_watt` feletti mérés hibásnak számít és kimarad. Ha 1000 W felett sprintelsz, emeld meg, például 2000-re. |
 | BLE eszköz lassan csatlakozik | Név alapú keresésnél a program azonnal csatlakozik, amint az eszköz hirdet – ha mégis lassú, az eszköz nincs hatótávon belül vagy nem hirdet. |
 
 ## Tesztek

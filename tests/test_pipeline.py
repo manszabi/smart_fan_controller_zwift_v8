@@ -8,10 +8,14 @@ használ pytest-asyncio-t – konzisztensen a TestBleFanReconnect mintájával).
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import socket
 import struct
 import time
+from types import SimpleNamespace
+
+import pytest
 
 from smart_fan_controller.config import DataSource, ZoneMode
 from smart_fan_controller.config.schemas import (
@@ -187,6 +191,36 @@ class TestAsyncPipeline:
 
         asyncio.run(scenario())
         assert len(attempts) == 2
+
+    @pytest.mark.parametrize("healthy_s,runs", [(3600.0, 8), (1.0, 4)])
+    def test_guarded_task_retry_limit_is_per_fault(
+        self, monkeypatch, caplog, healthy_s, runs
+    ):
+        """Csak az egymást sűrűn követő hibák adódnak össze.
+
+        Korábban négy, órákkal egymás után jött hiba is végleg leállította a
+        feladatot (pl. a ventilátor BLE-kapcsolatát), és erről a felhasználó
+        nem kapott üzenetet.
+        """
+        from smart_fan_controller.processors import processors
+
+        clock = SimpleNamespace(now=0.0)
+        monkeypatch.setattr(
+            processors, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        monkeypatch.setattr(logging.getLogger("user"), "propagate", True)
+        started: list[float] = []
+
+        async def job():
+            started.append(clock.now)
+            clock.now += healthy_s
+            if len(started) < 8:
+                raise RuntimeError("szimulált hiba")
+
+        with caplog.at_level(logging.WARNING, logger="user"):
+            asyncio.run(_guarded_task(
+                job(), "BLEFanOutput", max_retries=3, retry_delay=0, coro_factory=job))
+        assert len(started) == runs
+        assert ("Leállt egy részegység (BLEFanOutput)" in caplog.text) == (runs == 4)
 
 
 class TestZwiftUdpReceiver:

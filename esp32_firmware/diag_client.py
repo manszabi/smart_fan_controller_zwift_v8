@@ -7,11 +7,13 @@ A firmware (v7.6.1+) a fan karakterisztikán (ffe1) szolgálja ki a diag parancs
     DIAG?        -> 0x02"DIAG_BEGIN" <chunkok...> 0x04"DIAG_END"
     DIAGCLR      -> "DIAG_CLEARED"
 
-A napló csak akkor tartalmaz bejegyzést, ha tényleg történt valami:
-    [boot]   reason=BROWNOUT(11) heap=... min=...   -> hibás reset (pl. brownout)
+Az első sor a futó, stabilnak bizonyult firmware verziója. További bejegyzés csak
+akkor van, ha történt valami (a teljes lista a TOOLS_README.md-ben):
+    [ver] 7.22.0
+    [boot] reason=BROWNOUT(9) heap=... min=...      -> hibás reset (pl. brownout)
     [lowmem] heap=... min=... t=...s                -> kevés szabad memória
-    [sleep]  src=...                                 -> honnan indult a deep sleep
-    [ota]    bad magic=0x.. size=...                 -> rossz/sérült firmware fájl (nem 0xE9)
+    [relay] 1 STUCK zone=...                        -> beragadt relé
+    [ota] bad magic=0x.. size=...                   -> rossz firmware fájl (nem 0xE9)
 
 Használat:
     pip install bleak
@@ -19,12 +21,19 @@ Használat:
     python3 diag_client.py --pin 123456
     python3 diag_client.py --address AA:BB:CC:DD:EE:FF
     python3 diag_client.py --clear          # lekérés után törli a naplót
+
+Kilépési kód: 0 = sikerült, 1 = nincs meg az eszköz, 2 = nem válaszol, 3 = rossz PIN,
+4 = a napló nem érkezett meg, 5 = a törlés nem igazolt.
 """
 
 import argparse
 import asyncio
+import sys
 
-from bleak import BleakClient, BleakScanner
+try:
+    from bleak import BleakClient, BleakScanner
+except ModuleNotFoundError:
+    sys.exit('Hiányzik a bleak. Telepítés: python -m pip install "bleak>=3.1.0"')
 
 DEVICE_NAME = "FanController"
 FFE1 = "0000ffe1-0000-1000-8000-00805f9b34fb"
@@ -95,7 +104,7 @@ async def main() -> int:
             print("AUTH timeout (nincs válasz).")
             return 2
         if not auth_ok:
-            print("AUTH sikertelen (rossz PIN vagy lezárva).")
+            print("AUTH sikertelen (rossz PIN, vagy 60 mp-es zárolás).")
             return 3
 
         # 2) DIAG? lekérés
@@ -122,6 +131,7 @@ async def main() -> int:
                 print("Napló törölve.")
             except asyncio.TimeoutError:
                 print("Törlés visszaigazolás timeout.")
+                return 5
 
         await client.stop_notify(FFE1)
     return 0
@@ -132,8 +142,8 @@ if __name__ == "__main__":
         raise SystemExit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\nMegszakítva (Ctrl+C).")
+        raise SystemExit(130) from None
     finally:
-        import sys
         if sys.platform == "win32":
             try:
                 input("\nNyomj Entert az ablak bezárásához...")

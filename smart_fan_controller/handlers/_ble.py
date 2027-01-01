@@ -14,11 +14,16 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import contextlib
 import logging
 import os
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
+
+from smart_fan_controller.config.schemas import BleConfig, DatasourceConfig
+from smart_fan_controller.core.helpers import resolve_log_dir
 
 logger = logging.getLogger("zwift_fan_controller_new")
 user_logger = logging.getLogger("user")
@@ -73,8 +78,23 @@ def _warn_if_bluetooth_unavailable(exc: BaseException, label: str) -> bool:
         )
     return is_bt
 
-from smart_fan_controller.config.schemas import BleConfig, DatasourceConfig
-from smart_fan_controller.core.helpers import resolve_log_dir
+
+@contextlib.contextmanager
+def _foreign_cancel_is_error() -> Iterator[None]:
+    """Turn a CancelledError that nobody here asked for into an error.
+
+    bleak's Windows backend raises CancelledError when Windows itself aborts
+    an operation (e.g. the device drops off during the service discovery).
+    Taken for our own shutdown request, it silently ended the connection
+    handling until the program was restarted.
+    """
+    try:
+        yield
+    except asyncio.CancelledError as exc:
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise
+        raise ConnectionError("a Windows megszakította a Bluetooth-műveletet") from exc
 
 
 # ============================================================
@@ -453,6 +473,8 @@ class BLEFanOutputController:
         self._conn_lock: asyncio.Lock = asyncio.Lock()
         # The timed background reconnect task (started/stopped by run()).
         self._reconnect_task: asyncio.Task[None] | None = None
+        # Reference to a disconnect started from a notification callback
+        self._drop_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         gs = settings["global_settings"]
         self._log_dir: str = resolve_log_dir(gs.log_directory)
@@ -460,7 +482,7 @@ class BLEFanOutputController:
 
     @property
     def auth_failed(self) -> bool:
-        """True when authentication failed (wrong PIN)."""
+        """True when authentication failed (wrong or missing PIN)."""
         return self._auth_failed
 
     def __repr__(self) -> str:
@@ -530,10 +552,11 @@ class BLEFanOutputController:
         # --- Auto-discovery (no device_name configured) ---
         if not self.device_name:
             try:
-                matched, _ = await _scan_ble_with_autodiscovery(
-                    self.scan_timeout, self.service_uuid, "BLE Fan (auto)",
-                    self._log_dir, self._logging_enabled
-                )
+                with _foreign_cancel_is_error():
+                    matched, _ = await _scan_ble_with_autodiscovery(
+                        self.scan_timeout, self.service_uuid, "BLE Fan (auto)",
+                        self._log_dir, self._logging_enabled
+                    )
                 if matched is not None:
                     self._device_address = matched.address
                     user_logger.info(
@@ -543,7 +566,7 @@ class BLEFanOutputController:
                     logger.info(
                         f"BLE Fan auto-felderítés: {matched.name} ({matched.address})"
                     )
-                    return await self._connect()
+                    return await self._connect(matched)
                 user_logger.warning(
                     f"⚠ BLE Fan: nem található eszköz a(z) {self.service_uuid} "
                     f"service UUID-val – újrapróbálkozás..."
@@ -557,15 +580,16 @@ class BLEFanOutputController:
         # find_device_by_name: returns as soon as the device shows up
         # (discover() would always wait out the full scan_timeout)
         try:
-            device = await BleakScanner.find_device_by_name(
-                self.device_name, timeout=self.scan_timeout
-            )
+            with _foreign_cancel_is_error():
+                device = await BleakScanner.find_device_by_name(
+                    self.device_name, timeout=self.scan_timeout
+                )
             if device is not None:
                 self._device_address = device.address
                 user_logger.info(
                     f"✓ BLE Fan eszköz megtalálva: {device.name} ({device.address})"
                 )
-                return await self._connect()
+                return await self._connect(device)
 
             user_logger.warning(f"⚠ BLE Fan eszköz nem található: '{self.device_name}'")
             return False
@@ -575,8 +599,12 @@ class BLEFanOutputController:
                 user_logger.warning(f"⚠ BLE Fan keresési hiba: {exc}")
             return False
 
-    async def _connect(self) -> bool:
+    async def _connect(self, device: Any = None) -> bool:
         """Connect to the previously discovered BLE device.
+
+        Args:
+            device: The device object of a scan that has just finished.
+                Given only an address, bleak runs a scan of its own first.
 
         Returns:
             True when the connection succeeded.
@@ -597,14 +625,15 @@ class BLEFanOutputController:
                 await self.disconnect()
 
             client = BleakClient(
-                self._device_address,
+                device or self._device_address,
                 timeout=self.connection_timeout,
                 disconnected_callback=self._on_disconnect,
             )
             self._client = client
 
             self.off_confirmed.clear()
-            await client.connect()
+            with _foreign_cancel_is_error():
+                await client.connect()
 
             # Print the GATT characteristic UUIDs after connecting (the
             # only time they are readable)
@@ -617,8 +646,10 @@ class BLEFanOutputController:
                 if not ok:
                     await self.disconnect()
                     return False
+            else:
+                await self._listen_without_pin()
 
-            if not await self._write_raw("ROLLER:1"):
+            if not await self._write_raw("ROLLER:1") or self._auth_failed:
                 await self.disconnect()
                 return False
             self.is_connected = True
@@ -649,12 +680,13 @@ class BLEFanOutputController:
                 self.off_confirmed.set()
 
         try:
-            async with asyncio.timeout(self.command_timeout):
-                await client.start_notify(self.characteristic_uuid, notified)
-                await client.write_gatt_char(
-                    self.characteristic_uuid, f"AUTH:{self.pin_code}".encode(), response=True,
-                )
-            resp = await asyncio.wait_for(reply, self.command_timeout)
+            with _foreign_cancel_is_error():
+                async with asyncio.timeout(self.command_timeout):
+                    await client.start_notify(self.characteristic_uuid, notified)
+                    await client.write_gatt_char(
+                        self.characteristic_uuid, f"AUTH:{self.pin_code}".encode(), response=True,
+                    )
+                resp = await asyncio.wait_for(reply, self.command_timeout)
         except Exception as exc:
             logger.warning("BLE AUTH nem sikerült (%s)", type(exc).__name__)
             return False
@@ -670,6 +702,39 @@ class BLEFanOutputController:
         else:
             logger.warning("Ismeretlen BLE AUTH válasz, kapcsolat bontása")
         return False
+
+    async def _listen_without_pin(self) -> None:
+        """Subscribe to the replies of a device configured without a PIN.
+
+        A firmware that does want a PIN accepts the GATT writes but answers
+        every command with AUTH_REQUIRED. Unheard, that looked like a
+        working connection: ONLINE on the HUD, and a fan that never moved.
+        """
+        client = self._client
+        if client is None:
+            return
+
+        def notified(_sender: Any, data: bytes) -> None:
+            if client is not self._client:
+                return
+            if data == b"ROLLER_OFF":
+                self.off_confirmed.set()
+            elif data == b"AUTH_REQUIRED" and not self._auth_failed:
+                self._auth_failed = True
+                self.is_connected = False
+                user_logger.warning(
+                    "⚠ BLE Fan: a vezérlő PIN-kódot kér. Írd be a settings.json "
+                    "'ble_fan' → pin_code mezőjébe, és indítsd újra a programot."
+                )
+                self._drop_task = asyncio.create_task(self.disconnect())
+
+        try:
+            with _foreign_cancel_is_error():
+                async with asyncio.timeout(self.command_timeout):
+                    await client.start_notify(self.characteristic_uuid, notified)
+        except Exception as exc:
+            # A device without notifications still takes the commands
+            logger.info("BLE Fan: a válaszok nem figyelhetők (%s)", type(exc).__name__)
 
     def _on_disconnect(self, client: Any) -> None:
         """Callback for an unexpected BLE disconnect.
@@ -760,6 +825,10 @@ class BLEFanOutputController:
         if self._retry_count >= self.max_retries:
             if self._retry_reset_time is None:
                 self._retry_reset_time = now
+                # Search again in the next round: a replaced controller, or
+                # the wrong device picked by the auto-discovery, would
+                # otherwise be called at its old address until a restart
+                self._device_address = None
                 user_logger.warning(
                     f"⚠ BLE Fan: {self.max_retries} sikertelen próbálkozás, "
                     f"{self.RETRY_RESET_SECONDS}s várakozás..."
@@ -802,14 +871,18 @@ class BLEFanOutputController:
                 # been established meanwhile as a zone-send side effect).
                 if self.is_connected or self._auth_failed:
                     continue
-                ok = await self._reconnect_once()
-                if ok and self._desired_zone is not None:
-                    await self._write_level(self._desired_zone)
-                    # A zone requested while that write was in flight was
-                    # only recorded (_send_zone skips when the lock is
-                    # held) – catch up, or the fan stays on the old level.
-                    while self.is_connected and self.last_sent != self._desired_zone:
+                try:
+                    ok = await self._reconnect_once()
+                    if ok and self._desired_zone is not None:
                         await self._write_level(self._desired_zone)
+                        # A zone requested while that write was in flight was
+                        # only recorded (_send_zone skips when the lock is
+                        # held) – catch up, or the fan stays on the old level.
+                        while self.is_connected and self.last_sent != self._desired_zone:
+                            await self._write_level(self._desired_zone)
+                except Exception as exc:
+                    # Nothing watches this task: it must outlive any error
+                    logger.error("BLE Fan újracsatlakozási hiba: %r", exc, exc_info=True)
 
     async def _write_level(self, zone: int) -> bool:
         """Track GATT delivery independently of physical relay state."""
@@ -829,10 +902,11 @@ class BLEFanOutputController:
         if command == "ROLLER:0":
             self.off_confirmed.clear()
         try:
-            await asyncio.wait_for(
-                client.write_gatt_char(self.characteristic_uuid, command.encode(), response=True),
-                timeout=self.command_timeout,
-            )
+            with _foreign_cancel_is_error():
+                await asyncio.wait_for(
+                    client.write_gatt_char(self.characteristic_uuid, command.encode(), response=True),
+                    timeout=self.command_timeout,
+                )
         except Exception as exc:
             user_logger.warning("BLE íráshiba (%s) %s", command, type(exc).__name__)
             return False
@@ -847,10 +921,11 @@ class BLEFanOutputController:
             # then sees an intentional disconnect and does not alert.
             self.is_connected = False
             try:
-                await asyncio.wait_for(
-                    client.disconnect(),
-                    timeout=self.DISCONNECT_TIMEOUT,
-                )
+                with _foreign_cancel_is_error():
+                    await asyncio.wait_for(
+                        client.disconnect(),
+                        timeout=self.DISCONNECT_TIMEOUT,
+                    )
             except Exception as exc:
                 logger.debug(f"BLE disconnect hiba: {exc}")
             finally:
@@ -934,7 +1009,8 @@ class _BLESensorInputHandler(abc.ABC):
 
         while True:
             try:
-                await self._scan_and_subscribe()
+                with _foreign_cancel_is_error():
+                    await self._scan_and_subscribe()
                 self._retry_count = 0
                 self.is_connected = False
                 user_logger.warning(
@@ -976,7 +1052,6 @@ class _BLESensorInputHandler(abc.ABC):
             return
 
         label = self._sensor_label
-        addr = None
 
         if self.device_name:
             # --- Name based lookup ---
@@ -988,28 +1063,26 @@ class _BLESensorInputHandler(abc.ABC):
             )
             if device is None:
                 raise RuntimeError(f"{label} eszköz nem található: '{self.device_name}'")
-            addr = device.address
             user_logger.info(
                 f"✓ {label} eszköz megtalálva: {device.name} ({device.address})"
             )
         else:
             # --- Auto-discovery based on the service UUID ---
-            matched, _ = await _scan_ble_with_autodiscovery(
+            device, _ = await _scan_ble_with_autodiscovery(
                 self.scan_timeout,
                 self.SERVICE_UUID,
                 f"{label} (auto)",
                 self._log_dir,
                 self._logging_enabled,
             )
-            if matched is None:
+            if device is None:
                 raise RuntimeError(
                     f"{label}: nem található szolgáltatás eszköz – "
                     "újrapróbálkozás..."
                 )
-            addr = matched.address
             user_logger.info(
                 f"✓ {label} auto-csatlakozás: "
-                f"{matched.name or '(névtelen)'} ({matched.address})"
+                f"{device.name or '(névtelen)'} ({device.address})"
             )
 
         # Event-driven disconnect watch (official bleak pattern): the
@@ -1017,12 +1090,13 @@ class _BLESensorInputHandler(abc.ABC):
         # the asyncio.Event directly is safe. No 1 Hz polling wakeups.
         disconnected = asyncio.Event()
 
+        # The device object, not its address: that would cost another scan
         async with BleakClient(
-            addr, disconnected_callback=lambda _c: disconnected.set()
+            device, disconnected_callback=lambda _c: disconnected.set()
         ) as client:
             self.is_connected = True
             self._retry_count = 0
-            user_logger.info(f"✓ {label} csatlakozva: {addr}")
+            user_logger.info(f"✓ {label} csatlakozva: {device.address}")
 
             # Print the GATT characteristic UUIDs after connecting (the
             # only time they are readable)
@@ -1095,7 +1169,8 @@ class BLEPowerInputHandler(_BLESensorInputHandler):
 class BLEHRInputHandler(_BLESensorInputHandler):
     """BLE Heart Rate Service (UUID: 0x180D) receiver.
 
-    Parse: flags byte bit 0 → 0 = 8-bit HR, 1 = 16-bit HR.
+    Parse: flags byte bit 0 → 0 = 8-bit HR, 1 = 16-bit HR. A strap without
+    skin contact keeps sending 0: that is no measurement, hence no data.
     """
 
     SERVICE_UUID = "0000180d-0000-1000-8000-00805f9b34fb"
@@ -1120,8 +1195,10 @@ class BLEHRInputHandler(_BLESensorInputHandler):
         if flags & 0x01:
             if len(data) < 3:
                 return None
-            return float(int.from_bytes(data[1:3], byteorder="little"))
-        return float(data[1])
+            bpm = int.from_bytes(data[1:3], byteorder="little")
+        else:
+            bpm = data[1]
+        return float(bpm) if bpm else None
 
 
 # ============================================================

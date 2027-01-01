@@ -30,7 +30,7 @@
   "power_zones": {
     "ftp": 200,                // Funkcionális küszöbteljesítmény wattban (0–1000)
     "min_watt": 0,             // Minimális érvényes watt (0–1000)
-    "max_watt": 1000,          // Maximális érvényes watt (0–1000)
+    "max_watt": 1000,          // Maximális érvényes watt (0–3000). 1000 W feletti sprinthez emeld meg
     "z1_max_percent": 60,      // Z1 felső határ az FTP %-ában (1–100)
     "z2_max_percent": 89,      // Z2 felső határ az FTP %-ában (1–100)
     // Zóna kiosztás:

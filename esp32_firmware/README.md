@@ -3,7 +3,7 @@
 ESP32-C3/C6 alapú **háromfokozatú ventilátor- és görgővezérlő**, BLE-n keresztül
 irányítható, OTA firmware-frissítéssel, és beépített diagnosztikai naplóval.
 
-**Aktuális firmware verzió:** `7.21.0` (2026-12-18)
+**Aktuális firmware verzió:** `7.22.0` (2026-12-31)
 
 > **Fő relé (`RELAY_MAIN`):** ez a relé kapcsolja a **görgőt ÉS a ventilátor tápját**
 > együtt (egy edzéshez kell a görgő; görgő/táp nélkül a ventilátor haszontalan).
@@ -31,6 +31,7 @@ irányítható, OTA firmware-frissítéssel, és beépített diagnosztikai napl�
 - [Particionálás](#particionálás)
 - [Diagnosztikai eszközök (Python)](#diagnosztikai-eszközök-python)
 - [Fordítás (build)](#fordítás-build)
+- [Tesztek](#tesztek)
 - [Időzítések összefoglaló](#időzítések-összefoglaló)
 - [Verziótörténet (kivonat)](#verziótörténet-kivonat)
 
@@ -156,15 +157,19 @@ A mért állapotot (`fanRelayEngaged[]`) a program összeveti az **elvárttal**
 reagál (`DIAG?` paranccsal a `diag.log` lekérdezhető):
 
 - **STUCK** – a zóna **OFF**, de a mérés **aktívat** jelez → beragadt/hegedt relé.
-  Reakció: **azonnali `STATE_FAILSAFE`** + figyelmeztetés + `diag.log`. A `diag.log`
-  **szinkron** (flush) íródik a failsafe-be lépés **előtt**, így a naplózás nem
-  szakad félbe. (A `fanRelayEngaged` ekkor már a 40 ms ablak + 80 ms debounce-on átment.)
+  Reakció: **azonnali `STATE_FAILSAFE`** + `diag.log`. Előbb minden kimenet lekapcsol, a
+  napló és az NVS írása csak utána jön (`[FIX-ESP-73]`). (A `fanRelayEngaged` ekkor már a
+  40 ms ablak + 80 ms debounce-on átment.)
+- **no AC** – a bontó-érintkezős bekötésnél a kikapcsolt fokozatok bontóján mindig van
+  AC. Ha **egyiken sincs**, akkor a hálózat, a biztosíték vagy a fő relé esett ki, nem egy
+  ventilátor-relé ragadt be. A reakció ugyanaz a failsafe, a naplóba
+  `[relay] no AC (mains/main relay)` kerül (`[FIX-ESP-74]`).
 - **NOAC** – a zóna **ON**, de a mérés **inaktív** → relé/biztosíték/ventilátor/hálózat hiba.
   Reakció: `FAN_SENSE_MISMATCH_CONFIRM_MS` (**300 ms**) debounce után **egyszeri**
   figyelmeztetés + `diag.log`, **failsafe NÉLKÜL** — a rendszer fut tovább. A debounce
   a grace **után** számol (a két relé közti break-before-make átmenetet a grace fedi,
-  ezért az nem ad téves NOAC-ot). A latch (`fanNoacWarned`) megakadályozza az ismételt
-  naplózást, az eltérés megszűntével (vagy relé-parancsnál) újraélesedik.
+  ezért az nem ad téves NOAC-ot). A `[relay] N NOAC zone=…` sor relénként és bootonként
+  **egyszer** kerül a naplóba, hogy ne szorítsa ki a többi bejegyzést (`[FIX-ESP-77]`).
 
 > **Fő relé OFF → nincs értékelés (7.14.0):** mivel a `RELAY_MAIN` adja a ventilátor
 > tápját, **kikapcsolt fő relénél nincs AC** a fan-ágakon, így a sense értelmezhetetlen
@@ -190,7 +195,8 @@ mellett a **`FAN_SENSE_ENABLE`** makróval ki/be kapcsolható (`1` = be, `0` = k
 - **STATE_NORMAL** – normál működés: BLE vagy kézi vezérlés, fő relé (görgő + táp) + fokozatok.
 - **STATE_FAILSAFE** – biztonsági állapot, ha egyszerre **2 vagy több** ventilátor-relé
   aktív (hibás állapot), a bontó-érintkező figyelés **STUCK**-ot jelez, **vagy** a bootkori
-  relé-önteszt **beragadt fő relét** észlel. Ekkor minden relé lekapcsol és mindkét LED villog.
+  relé-önteszt **beragadt fő relét** észlel, valamint ha görgőzés közben kimarad a hálózat.
+  Ekkor minden relé lekapcsol és mindkét LED villog.
 
 ### Gombvezérlés
 
@@ -199,10 +205,13 @@ A `OneButton` könyvtár kezeli a gombot:
 | Gesztus | Hatás |
 |---|---|
 | **Egyszeres kattintás** | Ha minden ki: relék + fő relé (görgő/táp) be. Ha aktív ventilátor fokozat: a ventilátor leáll (a fő relé bekapcsolva marad). Ha a fő relé jár és a fokozat 0: fő relé ki + relék ki. |
-| **Dupla kattintás** | **Kézi mód** be/léptetés. Belépéskor leállítja a BLE-t, és fokozatot léptet: 1 → 2 → 3 → 0 → 1 … (a fő relét feltételezi — előbb egy kattintás kapcsolja be). |
-| **Három 3x kattintás** | Vissza **automata módba**: ventilátor ki, BLE advertising újraindul. |
-| **Öt 5x kattintás** | A reléfigyelés és boot teszt ki/be kapcsolása. Aktiválását a két led felváltva villogása jelzi, gomnyomáskor gyors boot után lassabb a villogás. NVS memória tárolja. |
+| **Dupla kattintás** | **Kézi mód** be/léptetés. Belépéskor leállítja a BLE-t, és fokozatot léptet: 1 → 2 → 3 → 0 → 1 … A ventilátorhoz a fő relé is kell. Álló görgőnél a kiválasztott fokozat a görgő indításakor kapcsol be. |
+| **3× kattintás** | Vissza **automata módba**: ventilátor ki, BLE advertising újraindul. |
+| **5× kattintás** | A reléfigyelés és a bootteszt ki-/bekapcsolása, majd újraindulás. A két LED 1 mp-ig felváltva villog. Amíg a figyelés ki van kapcsolva, minden indulás elején is. A beállítást az NVS tárolja. |
 | **Hosszú nyomás (elengedésre)** | **Deep sleep** (`src=button-longpress`). |
+
+Alvásból a gomb ébreszti az eszközt. Ez a nyomás csak ébreszt, akármeddig tartod: a gomb
+az első elengedés után fogad parancsot (`[FIX-ESP-75]`).
 
 ### BLE vezérlés és parancsok
 
@@ -228,6 +237,8 @@ A vezérlő parancsokat a `ffe1` karakterisztikára kell írni (UTF-8 szöveg):
 Sikertelen kísérletek: **5 próbálkozás után 60 mp-es zárolás** (`AUTH_LOCKED`). A számláló
 és a zárolás v7.19.0 óta **bontás után is megmarad** (csak a zárolás lejárta, sikeres AUTH
 vagy újraindulás nullázza), így újracsatlakozással nem kerülhető meg.
+Egyszerre **egy** kliens csatlakozhat. Aki 60 mp alatt nem küld jó PIN-t, azt az eszköz
+leválasztja, hogy ne foglalja a helyet az app elől (`[FIX-ESP-76]`).
 
 A `ROLLER:0` törli a függő fokozatváltást is. A 7.20.0 verzió a kikapcsolási
 parancs végrehajtása után `ROLLER_OFF` értesítést küld. Ez szoftveres visszajelzés,
@@ -255,7 +266,7 @@ jelez (zóna OFF, de aktív mérés), vagy a **bootkori relé-önteszt beragadt 
 észlel (lásd lentebb), azonnal `STATE_FAILSAFE`-be vált:
 
 - minden relé lekapcsol (`RELAY_EN` LOW),
-- mindkét LED ~2 Hz-cel villog,
+- mindkét LED ~5 Hz-cel villog,
 - **10 mp** után az eszköz deep sleepbe megy (`FAILSAFE_TIMEOUT_MS`, `src=failsafe-timeout`).
 
 > **Failsafe belépéskor a fő relé (görgő/táp) ÉS a fokozat állapota minden tárolóban
@@ -335,7 +346,7 @@ Menete:
 
 - `RELAY_EN` be, a **fő relé (`RELAY_MAIN`) végig OFF**, a ventilátor-reléket
   `FAN1 → FAN2 → FAN3` sorban kapcsolja (egyszerre **csak egy** lehet aktív; időzítés:
-  `RELAY_TEST_ON_MS`=120 ms, `RELAY_TEST_GAP_MS`=60 ms).
+  `RELAY_TEST_ON_MS`=200 ms, `RELAY_TEST_GAP_MS`=200 ms).
 - Mivel a fő relé OFF, a fan-ágakon **nem szabad AC-nak lennie**. A teszt közben
   mintázza a H11AA1M bontó-érintkezőket: ha **mégis van AC**, az a **fő relé
   beragadását** (zárva ragadt → táp átszivárog) jelzi. A figyelt vonal a bekötéshez
@@ -344,7 +355,7 @@ Menete:
 - Beragadás esetén: `DBG("main_relay stuck")` + `diag.log: [relay] main stuck!` +
   azonnali **`STATE_FAILSAFE`**.
 
-A teljes teszt ~0,5 s, így a boot nem nyúlik hosszúra.
+A teljes teszt ~1,2 s. Indítás után legfeljebb 15 s-ig vár a futásra, utána elévül.
 
 ---
 
@@ -366,10 +377,11 @@ mechanizmus tárolja, egymást kiegészítve:
 
 ### NVS (flash, áramtalanítást is túlél)
 
-- **Mikor:** a fokozat csak ha **30 mp-ig stabil** maradt (`NVS_SAVE_STABLE_MS`),
-  vagy 5 percenként kényszerítve (`NVS_FORCE_SAVE_MS`); a fő relé állapota pedig ha eltér
-  az NVS-ben tárolttól. Mindkettő a `loop()`-ból hívott
-  `saveZoneToNvsIfStable()`-ben, **csak ha nem fut OTA**.
+- **Mikor:** a fokozat csak ha **30 mp-ig stabil** maradt (`NVS_SAVE_STABLE_MS`). Sűrű
+  váltogatásnál, amikor sosincs 30 mp nyugalom, legkésőbb **5 perccel az első nem mentett
+  váltás után** (`NVS_FORCE_SAVE_MS`, `[FIX-ESP-72]`). A fő relé állapota azonnal, ha eltér
+  az NVS-ben tárolttól, és ilyenkor vele együtt a fokozat is. Mindez a `loop()`-ból hívott
+  `saveZoneToNvsIfStable()`-ben történik, **csak ha nem fut OTA**.
 - **Miért késleltetve / loop-ból:** hogy **ne írjunk flasht** a brownout-veszélyes
   kapcsolási pillanatban (a be-/kikapcsolási áramlökéskor), és kíméljük a flash-kopást.
 - **Cache:** `nvsLastSavedZone` / `nvsLastSavedMain` megakadályozza a fölösleges
@@ -381,8 +393,10 @@ mechanizmus tárolja, egymást kiegészítve:
 A fokozat és a fő relé (görgő/táp) **csak hibás reset után** áll vissza automatikusan:
 
 ```
-ESP_RST_BROWNOUT | ESP_RST_UNKNOWN | ESP_RST_INT_WDT | ESP_RST_TASK_WDT | ESP_RST_WDT
+ESP_RST_BROWNOUT | ESP_RST_PWR_GLITCH | ESP_RST_UNKNOWN | ESP_RST_INT_WDT | ESP_RST_TASK_WDT | ESP_RST_WDT
 ```
+
+`PANIC` (programösszeomlás) és `SW` (kért újraindítás) után nem.
 
 **A fő relé dönt először** (`[FIX-ESP-30]`): a visszaállítás **csak akkor** indítja
 újra a görgőt + ventilátort, ha a fő relé a reset előtt **tényleg aktív volt**:
@@ -393,6 +407,8 @@ ESP_RST_BROWNOUT | ESP_RST_UNKNOWN | ESP_RST_INT_WDT | ESP_RST_TASK_WDT | ESP_RS
 
 Ha a fő relé **nem volt aktív** (vagy ismeretlen), az eszköz **idle** állapotban
 marad — így egy spontán hibás reset **nem indít** váratlanul görgőt/ventilátort.
+Minden olyan indulás, amely nem állít vissza, a „volt aktív" jelzést is törli, ezért egy
+**későbbi** hibás reset sem indítja el a rég álló görgőt (`[FIX-ESP-70]`).
 
 Ha a fő relé **aktív volt**, a fokozat **RTC-elsőbbséggel** áll vissza (a korábbi
 „magasabb zóna" heurisztika helyett — az RTC mindig a legfrissebb, az NVS késik):
@@ -423,16 +439,22 @@ A firmware egy kis (max **512 byte**, körkörös) naplót vezet a fájlrendszer
 deep sleep belépés, OTA health-check OK — **nem**):
 
 ```
-[ver] 7.14.0                                     -> stabil firmware-verzió (sticky, lásd lentebb)
-[boot]  CRC32 self-test FAIL -> OTA off. Just serial update!  -> CRC-önteszt bukott → OTA letiltva
-[boot]  reason=BROWNOUT(11) heap=... min=...     -> hibás reset (pl. brownout)
-[boot]  loop-break idle n=...                    -> túl sok gyors hibás reset → idle marad
-[lowmem] heap=... min=... t=...s                 -> kevés szabad memória (<20 kB)
-[relay] 1 2 ACTIVE ST zone=...                   -> ≥2 ventilátorrelé egyszerre aktív → failsafe
-[relay] 3 STUCK zone=...                          -> beragadt ventilátorrelé (STUCK) → failsafe
-[relay] main stuck!                               -> bootkori relé-önteszt: beragadt fő relé → failsafe
-[ota]   bad magic=0x.. size=...                  -> rossz/sérült firmware fájl
-[ota] crc retry                                 -> OTA part CRC-hiba, újraküldés
+[ver] 7.22.0                             -> stabil firmware-verzió (sticky, lásd lentebb)
+[boot] reason=BROWNOUT(9) heap=... min=... -> hibás reset (pl. brownout)
+[boot] loop-break idle n=...             -> túl sok gyors hibás reset → idle marad
+[boot] CRC32 self-test FAIL -> OTA off. Just serial update!  -> CRC-önteszt bukott → OTA letiltva
+[boot] TWDT ... failed: ...              -> a watchdog beállítása nem sikerült
+[boot] BLE init failed                   -> a Bluetooth nem indult el
+[fs] mount failed -> formatted           -> a fájlrendszert formázni kellett (a korábbi napló elveszett)
+[lowmem] heap=... min=... t=...s         -> kevés szabad memória (<20 kB)
+[relay] 1 2 ACTIVE ST zone=...           -> ≥2 ventilátorrelé egyszerre aktív → failsafe
+[relay] 3 STUCK zone=...                 -> beragadt ventilátorrelé (STUCK) → failsafe
+[relay] no AC (mains/main relay) zone=... -> járó görgőnél nincs hálózat a ventilátor ágán → failsafe
+[relay] 2 NOAC zone=...                  -> a relé nem húzott be, a rendszer fut tovább
+[relay] main stuck! hits=.../...         -> bootkori relé-önteszt: beragadt fő relé → failsafe
+[ota] bad magic=0x.. size=...            -> rossz/sérült firmware fájl
+[ota] crc retry                          -> OTA part CRC-hiba, újraküldés
+[ota] abort: ...                         -> megszakadt OTA és az oka
 ```
 
 **`[ver]` — sticky firmware-verzió sor:** a napló **első sora** mindig a stabil
@@ -489,8 +511,9 @@ A frissítés a dedikált OTA BLE szolgáltatáson keresztül történik. Védel
   A health-check sikere a **soros logba** kerül, a diag.log-ba **nem** (csak hibák).
 
 > **Tipp:** mindig az alkalmazás `*.ino.bin` fájlját töltsd fel — ne a
-> `*.merged.bin`, `*.partitions.bin` vagy gzip-elt (`0x1F`) fájlt. Ellenőrzéshez:
-> `python3 ota_diagnostic.py firmware.bin`.
+> `*.merged.bin`, `*.bootloader.bin`, `*.partitions.bin` vagy gzip-elt fájlt. A küldő
+> ezeket a feltöltés előtt elutasítja, és kiírja, melyik laphoz készült a fájl. Külön
+> ellenőrzéshez: `python3 ota_diagnostic.py firmware.bin`.
 
 ---
 
@@ -530,14 +553,16 @@ staging fájlt (`/update.bin`).
 
 ## Diagnosztikai eszközök (Python)
 
-A repóban három Python eszköz található (részletek: `TOOLS_README.md`).
+A repó Python eszközei (részletek: `TOOLS_README.md`, az OTA-küldőé:
+[`sender/README.md`](sender/README.md)).
 Windows alatt futtasd a [sender/setup_ota.bat](sender/setup_ota.bat) fájlt a helyi BLE-környezet beállításához.
 
 | Eszköz | Funkció |
 |---|---|
-| `diag_client.py` | A `/diag.log` lekérése BLE-n (reset okok, lowmem, sleep). |
+| `diag_client.py` | A `/diag.log` lekérése BLE-n (reset okok, relé-hibák, lowmem, OTA-hibák). |
 | `fan_stress.py` | Fokozat-edzés / stressz-teszt a BROWNOUT reprodukálásához. |
-| `ota_diagnostic.py` | A firmware `.bin` magic-byte és partíció-ellenőrzése. |
+| `ota_diagnostic.py` | Eldönti, hogy egy firmware `.bin` ép, feltölthető alkalmazás-e, és melyik laphoz készült. |
+| `serial_monitor.py` | Soros monitor, amely USB-kihúzás után magától visszacsatlakozik. |
 
 Példák:
 
@@ -552,12 +577,12 @@ python3 ota_diagnostic.py FanController_OTA_debug.ino.bin
 
 ## Fordítás (build)
 
-A 7.21.0 az **Arduino-ESP32 4.0.0** csomaghoz és a **OneButton 2.6.1** könyvtárhoz készült.
+A 7.22.0 az **Arduino-ESP32 4.0.0** csomaghoz és a **OneButton 2.6.2** könyvtárhoz készült.
 A 3.x-es core nem támogatott. A `BLE.h` a 4.0.0 része. Külön BLE-könyvtár telepítése ütközést okozhat.
 
 ### Arduino IDE Windows alatt
 
-1. A Boards Managerben telepítsd az **esp32 by Espressif Systems 4.0.0** csomagot. Válaszd a tényleges lapot (`XIAO_ESP32C3` vagy `XIAO_ESP32C6`). A Library Managerben telepítsd a **OneButton 2.6.1** verziót.
+1. A Boards Managerben telepítsd az **esp32 by Espressif Systems 4.0.0** csomagot. Válaszd a tényleges lapot (`XIAO_ESP32C3` vagy `XIAO_ESP32C6`). A Library Managerben telepítsd a **OneButton 2.6.2** verziót.
 2. A `FanController_OTA_debug` mappába másold a `FanController_OTA_debug.ino`, `FanSafety.h` és `FanProtocol.h` fájlokat, valamint a `partitions_custom.csv` fájlt **`partitions.csv`** néven. A régi `build` mappát hagyd ki. Nyisd meg az új `.ino` fájlt.
 3. Cseréld a nyilvános `BLE_AUTH_PIN` értéket saját PIN-re, és állítsd be ugyanazt a PC-n. A PIN önmagában nem titkosítja a BLE-forgalmat.
 4. Első átálláskor USB-s feltöltés javasolt, hogy a bootloader és a partíciós tábla is frissüljön. Előtte mentsd a szükséges adatokat. OTA-val csak az alkalmazás frissül. A 3.x-es bootloaderrel való átállást külön kell igazolni a hardveren.
@@ -574,7 +599,7 @@ az ESP32 indexet egyszer kell hozzáadni.
 arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
 arduino-cli core update-index
 arduino-cli core install esp32:esp32@4.0.0
-arduino-cli lib install OneButton@2.6.1
+arduino-cli lib install OneButton@2.6.2
 TARGET=c3 ./build.sh
 TARGET=c6 ./build.sh
 ```
@@ -591,8 +616,26 @@ A régi, verziókezelt `build/esp32.esp32.*` állományok korábbi kiadásokhoz 
 > van a forrás elején: `DEBUG` (ventilátorvezérlő), `OTA_DEBUG` (OTA-átvitel) és
 > `BOOT_DIAG` (boot-diagnosztika). A `Serial.begin(115200)` **csak akkor** fut le, ha
 > **legalább az egyik** be van kapcsolva (`SERIAL_ENABLED`). Ha mindhárom `0`, a Serial
-> el sem indul és semmilyen kiírás nincs (a debug-mentes build ~11 KB-tal kisebb).
+> el sem indul és semmilyen kiírás nincs (a debug-mentes build ~9 KB-tal kisebb).
 > Alapból mindhárom `0` (release build, Serial ki).
+
+---
+
+## Tesztek
+
+```bash
+python -m pip install "bleak>=3.1.0" pyserial pytest
+python -m pytest tests
+```
+
+A `tests/firmware_sim.cpp` a **teljes vázlatot** futtatja PC-n, C3- és C6-kiosztással
+(Linux és `g++` kell hozzá). A `tests/sim_stubs.h` utánozza a lapot, a reléket az
+érintkezőikkel, a hálózatot, a gombot, a telefont és az újraindulásokat. A
+forgatókönyvek egy-egy használati helyzetet játszanak végig, például beragadt relét,
+hálózatkimaradást, brownoutot vagy megszakadt OTA-t. Közben minden ezredmásodpercben
+teljesülniük kell az általános szabályoknak, például egyszerre legfeljebb egy fokozat
+relé lehet behúzva. Egy forgatókönyv önállóan is indítható, a `--list` felsorolja őket.
+A valódi rádiót, a panel elektromos zaját és a relék mechanikáját ez nem pótolja.
 
 ---
 
@@ -602,12 +645,14 @@ A régi, verziókezelt `build/esp32.esp32.*` állományok korábbi kiadásokhoz 
 |---|---|---|
 | `checkInterval` | 20 ms | állapotgép ütem |
 | `RELAY_SWITCH_DELAY_MS` | 10 ms | break-before-make szünet |
-| `RELAY_TEST_ON_MS` / `RELAY_TEST_GAP_MS` | 120 / 60 ms | bootkori relé-önteszt: relé ON / szünet |
+| `RELAY_TEST_ON_MS` / `RELAY_TEST_GAP_MS` | 200 / 200 ms | bootkori relé-önteszt: relé ON / szünet |
 | `NVS_SAVE_STABLE_MS` | 30 000 ms | NVS-írás előtti stabilitási idő |
+| `NVS_FORCE_SAVE_MS` | 300 000 ms (5 perc) | legkésőbbi NVS-írás sűrű fokozatváltásnál |
 | `INACTIVITY_MS` | 3 600 000 ms (1 óra) | tétlenségi deep sleep |
 | `BLE_ZONE_TIMEOUT_MS` | 720 000 ms (12 perc) | Hitelesített BLE-kapcsolat nélküli fokozat-időkorlát |
 | `FAILSAFE_TIMEOUT_MS` | 10 000 ms | failsafe → deep sleep |
 | `FanSession::maxAttempts` / `lockoutMs` | 5 / 60 000 ms | BLE auth védelem |
+| `BLE_AUTH_TIMEOUT_MS` | 60 000 ms | PIN nélküli kliens leválasztása |
 | `LOW_HEAP_THRESHOLD` | 20 000 byte | lowmem napló küszöb |
 
 ---
@@ -619,6 +664,7 @@ A teljes, részletes változás-napló ([MOD-x] / [FIX-ESP-x] bejegyzésekkel):
 
 | Verzió | Változás |
 | --- | --- |
+| **7.22.0** | **Átvilágítás szimulátorral, tíz javítás** (`[FIX-ESP-69]`–`[FIX-ESP-78]`). Az álló görgőnél kért fokozat a görgő indulásakor bekapcsol. A nem visszaállító indulások törlik a „görgő járt" jelzést, ezért később sem indul el magától. Tápfeszültség-tüske után is van visszaállítás. A flash-írás nem a relékapcsolás pillanatára esik. Hibánál előbb a kimenetek kapcsolnak ki, utána jön a napló. Új naplósorok hálózatkimaradásra és be nem húzó relére. Az ébresztő gombnyomás nem parancs. A PIN nélküli kliens 60 mp után nem foglalja a kapcsolatot. Automata módra váltás után az app első fokozata is érvényes. |
 | **7.21.0** | Arduino-ESP32 4.0.0, kapcsolatonkénti BLE-kezelés, új GPIO-ébresztési API és 30 másodperces OTA-próba. |
 | **7.20.0** | Visszaállított fokozat időzítése, `ROLLER_OFF`, soros OTA-feldolgozás, időkorlát, hibakódok és hordozható C3/C6 build. |
 | **7.19.0** | **BLE-biztonság + OTA-újraindulás.** `[FIX-ESP-66]` **Az OTA-karakterisztika eddig PIN nélkül is mindent elfogadott**: a közelből bárki feltölthetett és telepíttethetett firmware-t, formázhatta vagy törölhette a fájlrendszert. Most ugyanaz az `AUTH:<pin>` kell hozzá (a `ffe1`-en, ugyanabban a kapcsolatban), mint a ventilátor-parancsokhoz; enélkül minden vezérlő-csomagra `0x0F "ERR: AUTH_REQUIRED"` a válasz. **A `sender/ota.py` ezt mostantól automatikusan elküldi** (`--pin`, alapért. `123456`). `[FIX-ESP-67]` **A hibás-PIN zárolás újracsatlakozással kijátszható volt**: bontáskor a számláló és a zárolás is nullázódott. Most csak a zárolás lejárta, sikeres AUTH vagy újraindulás nulláz → legfeljebb 5 próba percenként. `[FIX-ESP-68]` **Sikeres OTA után elmaradhatott az újraindulás**: ha a kliens az eredmény utáni 5 s-on belül bontott, a bontás-kezelő „megszakadt OTA"-nak vette és törölte az ütemezett rebootot → a régi firmware futott tovább. Most a bontás ilyenkor azonnali újraindulást vált ki. |
