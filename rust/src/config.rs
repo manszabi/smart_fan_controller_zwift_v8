@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -29,6 +29,7 @@ pub struct Settings {
     pub ble_fan: Fan,
     pub datasource: Inputs,
     pub zwift_api: Api,
+    #[cfg(windows)]
     pub hud: Hud,
 }
 #[derive(Deserialize)]
@@ -88,7 +89,9 @@ pub struct Api {
     pub username: String,
     pub password: String,
     pub poll_interval: f64,
+    pub separate_window: bool,
 }
+#[cfg(windows)]
 #[derive(Deserialize, Clone)]
 pub struct Hud {
     pub sound_volume: f32,
@@ -133,6 +136,24 @@ impl Inputs {
     pub fn uses(&self, src: Source) -> bool {
         ROLES.iter().any(|&r| self.source(r) == Some(src))
     }
+    pub fn ant_retry(&self) -> (Duration, u64) {
+        // Both profiles share the USB stick and the longer retry policy.
+        let max = |suffix: &str| {
+            ["power", "hr"]
+                .map(|id| {
+                    self.options[&format!("ant_{id}_{suffix}")]
+                        .as_u64()
+                        .unwrap()
+                })
+                .into_iter()
+                .max()
+                .unwrap()
+        };
+        (
+            Duration::from_secs(max("reconnect_interval")),
+            max("max_retries"),
+        )
+    }
     pub fn sensor(&self, role: Role) -> Result<Sensor> {
         let id = match role {
             Role::Power => "power",
@@ -176,76 +197,41 @@ impl Inputs {
 }
 impl Settings {
     pub fn parse(json: &str) -> Result<Self> {
-        let mut defaults: Value = serde_json::from_str(DEFAULT)?;
-        let input: Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))?;
-        for (section, obj) in input.as_object().context("JSON objektum szükséges")? {
-            if let Some(fields) = defaults[section].as_object_mut() {
-                fields.extend(
-                    obj.as_object()
-                        .with_context(|| format!("Hibás szakasz: {section}"))?
-                        .clone(),
-                );
-            }
-        }
-        let pin = &mut defaults["ble_fan"]["pin_code"];
-        if let Some(n) = pin.as_u64().filter(|n| *n <= 999999) {
-            *pin = Value::String(n.to_string());
-        }
-        let mut s: Self = serde_json::from_value(defaults).map_err(|_| {
-            anyhow::anyhow!("Hibás beállítástípus, adatforrás vagy zónamód. Ellenőrizd a mintát.")
-        })?;
-        let p = &s.power_zones;
+        crate::settings::parse(json, true)
+    }
+    pub fn apply_constraints(&mut self, strict: bool) -> Result<()> {
+        let s = self;
         let h = &mut s.heart_rate_zones;
-        let pct = |a, b| 0 < a && a < b && b <= 100;
-        ensure!(
-            p.ftp > 0
-                && p.min_watt < p.max_watt
-                && (2..=3000).contains(&p.max_watt)
-                && pct(p.z1_max_percent, p.z2_max_percent),
-            "Hibás teljesítményzónák"
-        );
-        ensure!(
-            h.resting_hr < h.max_hr
-                && h.valid_min_hr < h.valid_max_hr
-                && pct(h.z1_max_percent, h.z2_max_percent),
-            "Hibás pulzuszónák"
-        );
         if !h.enabled {
             h.zone_mode = Mode::PowerOnly;
             s.datasource.hr_source = None;
         }
-        let f = &s.ble_fan;
-        Uuid::parse_str(&f.service_uuid)?;
-        Uuid::parse_str(&f.characteristic_uuid)?;
-        ensure!(
-            [
-                f.scan_timeout,
-                f.connection_timeout,
-                f.command_timeout,
-                f.reconnect_interval
-            ]
-            .iter()
-            .all(|v| (1..=3600).contains(v)),
-            "Hibás BLE időzítés"
-        );
-        ensure!(
-            f.pin_code.as_ref().is_none_or(
-                |v| (1..=20).contains(&v.len()) && v.bytes().all(|n| n.is_ascii_digit())
-            ),
-            "Hibás PIN"
-        );
-        ensure!(
-            s.datasource.zwift_udp_port != 0 && (0.0..=3600.).contains(&s.zwift_api.poll_interval),
-            "Hibás Zwift időzítés vagy port"
-        );
-        ensure!(
-            (0.0..=1.0).contains(&s.hud.sound_volume) && (1..=100).contains(&s.hud.opacity),
-            "Hibás HUD hangerő vagy átlátszóság"
-        );
+        let interval = s.zwift_api.poll_interval;
+        if s.datasource.uses(Source::Zwiftudp)
+            && s.datasource.options["zwiftUDP_dropout_timeout"]
+                .as_f64()
+                .is_some_and(|t| t <= interval)
+        {
+            s.datasource.options.insert(
+                "zwiftUDP_dropout_timeout".into(),
+                Value::from((2. * interval + 5.).ceil() as u64),
+            );
+        }
+        for field in [
+            &mut s.ble_fan.service_uuid,
+            &mut s.ble_fan.characteristic_uuid,
+        ] {
+            if matches!(field.len(), 4 | 8) && field.bytes().all(|b| b.is_ascii_hexdigit()) {
+                *field = format!("{field:0>8}-0000-1000-8000-00805f9b34fb");
+            }
+            if strict {
+                Uuid::parse_str(field)?;
+            }
+        }
         for role in ROLES {
             s.datasource.sensor(role)?;
         }
-        Ok(s)
+        Ok(())
     }
 }
 
@@ -256,7 +242,7 @@ mod tests {
     fn validate_legacy_settings() {
         for raw in [
             "null",
-            r#"{"power_zones":{"ftp":0}}"#,
+            r#"{"power_zones":{"ftp":-1}}"#,
             r#"{"datasource":{"hr_source":"unknown"}}"#,
             r#"{"ble_fan":{"pin_code":"12x"}}"#,
         ] {

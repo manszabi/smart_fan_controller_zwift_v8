@@ -11,10 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -22,7 +22,7 @@ import (
 func packet(b []byte) Reading {
 	var m map[string]any
 	r := empty
-	if json.Unmarshal(b, &m) == nil {
+	if utf8.Valid(b) && json.Unmarshal(b, &m) == nil {
 		for i, key := range []string{"power", "heartrate"} {
 			if v, ok := m[key].(float64); ok {
 				r[i] = v
@@ -39,13 +39,25 @@ func (c *Config) filter(r Reading) Reading {
 	}
 	return r
 }
-func udp(ctx context.Context, c *Config, tx chan<- Reading) error {
+func udp(ctx context.Context, c *Config, o options, tx chan<- Reading) error {
 	addr := net.JoinHostPort(c.text("zwift_udp_host"), fmt.Sprint(c.Data["zwift_udp_port"]))
-	conn, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return err
+	var conn net.PacketConn
+	for attempt := 1; ; attempt++ {
+		var err error
+		conn, err = net.ListenPacket("udp", addr)
+		if err == nil {
+			break
+		}
+		delay := sec(min(attempt*5, 60))
+		log.Printf("Zwift UDP • %v. Újrapróbálkozás %v múlva.", err, delay)
+		if !waitFor(ctx, delay) {
+			return nil
+		}
 	}
 	defer conn.Close()
+	if !o.udp {
+		go supervise(ctx, o, c)
+	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	log.Println("Zwift UDP •", addr)
@@ -60,11 +72,14 @@ func udp(ctx context.Context, c *Config, tx chan<- Reading) error {
 			case tx <- r:
 			case <-ctx.Done():
 				return nil
+			default: // Discard excess packets, never queue old telemetry.
 			}
 		}
 	}
 }
-func player(data []byte, rider uint64) (Reading, error) {
+func player(data []byte, rider uint64) (Reading, error) { return new(session).decode(data, rider) }
+func (s *session) decode(data []byte, rider uint64) (Reading, error) {
+	s.cadence, s.speed = 0, 0
 	var id uint64
 	var r Reading
 	bad := errors.New("hibás Zwift PlayerState")
@@ -86,6 +101,10 @@ func player(data []byte, rider uint64) (Reading, error) {
 			switch number {
 			case 1:
 				id = v
+			case 6:
+				s.speed = v
+			case 9:
+				s.cadence = v
 			case 11:
 				r[1] = float64(v)
 			case 12:
@@ -113,6 +132,9 @@ const base = "https://us-or-rly101.zwift.com"
 const tokenURL = "https://secure.zwift.com/auth/realms/zwift/protocol/openid-connect/token"
 
 type session struct {
+	retryable                       bool
+	speed, cadence                  uint64
+	rate                            bool
 	client                          *http.Client
 	user, password, access, refresh string
 	expires                         time.Time
@@ -123,6 +145,13 @@ type session struct {
 var denied = errors.New("a Zwift elutasította a bejelentkezést")
 
 func (s *session) request(ctx context.Context, path string, form url.Values) ([]byte, error) {
+	s.retryable = false
+	timeout := sec(10)
+	if form != nil {
+		timeout = sec(15)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var req *http.Request
 	var err error
 	if form != nil {
@@ -144,19 +173,33 @@ func (s *session) request(ctx context.Context, path string, form url.Values) ([]
 	}
 	res, err := s.client.Do(req)
 	if err != nil {
+		s.retryable = true
 		return nil, err
 	}
 	defer res.Body.Close()
 	code := res.StatusCode
+	s.retryable = code == 429 || code >= 500
 	switch {
 	case code >= 200 && code < 300:
-		return io.ReadAll(io.LimitReader(res.Body, 4<<20))
-	case code == 404 && form == nil:
+		data, err := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
+		if err != nil {
+			s.retryable = true
+			return nil, err
+		}
+		if len(data) > 4<<20 {
+			return nil, errors.New("túl nagy Zwift válasz")
+		}
+		return data, nil
+	case (code == 404 || code == 406) && form == nil:
+		if code == 404 && strings.HasPrefix(path, "/relay/") {
+			s.stale = s.world
+		}
 		return nil, nil
 	case code == 429:
-		s.retry, _ = strconv.Atoi(res.Header.Get("Retry-After"))
-		if s.retry <= 0 {
-			s.retry = 60
+		s.rate = true
+		s.retry = 0
+		if str := res.Header.Get("Retry-After"); str != "" && strings.Trim(str, "0123456789") == "" {
+			s.retry, _ = strconv.Atoi(str)
 		}
 	case form != nil && (code == 400 || code == 401 || code == 403):
 		if s.refresh == "" {
@@ -169,6 +212,16 @@ func (s *session) request(ctx context.Context, path string, form url.Values) ([]
 	return nil, fmt.Errorf("Zwift HTTP %d", code)
 }
 func (s *session) login(ctx context.Context) error {
+	refresh := s.refresh != ""
+	err := s.authenticate(ctx)
+	if err != nil && refresh && ctx.Err() == nil {
+		// Python retries with the password on a token-less or rejected refresh.
+		s.refresh, s.rate, s.retry = "", false, 0
+		return s.authenticate(ctx)
+	}
+	return err
+}
+func (s *session) authenticate(ctx context.Context) error {
 	form := url.Values{"client_id": {"Zwift_Mobile_Link"}}
 	if s.refresh == "" {
 		form.Set("grant_type", "password")
@@ -237,23 +290,31 @@ func (s *session) poll(ctx context.Context) (Reading, error) {
 	}
 	path := fmt.Sprintf("/api/profiles/%d", s.rider)
 	if s.world == 0 {
-		paths := []string{path + "/activities?limit=1", path}
 		if s.stale != 0 {
-			paths[0], paths[1] = paths[1], paths[0]
-		}
-		for i, p := range paths {
-			w, e := s.lookup(ctx, p, "worldId", "world_id")
+			w, e := s.lookup(ctx, path, "worldId", "world_id")
 			if e != nil {
 				return empty, e
 			}
-			if w > 0 && (w != s.stale || i == 1) {
-				s.world = w
-				break
+			previous := s.stale
+			s.stale = 0
+			if w == 0 || w == previous {
+				return empty, nil
 			}
-		}
-		s.stale = 0
-		if s.world == 0 {
-			return empty, nil
+			s.world = w
+		} else {
+			for _, p := range []string{path + "/activities?limit=1", path} {
+				w, e := s.lookup(ctx, p, "worldId", "world_id")
+				if e != nil {
+					return empty, e
+				}
+				if w > 0 {
+					s.world = w
+					break
+				}
+			}
+			if s.world == 0 {
+				return empty, nil
+			}
 		}
 	}
 	b, err := s.request(ctx, fmt.Sprintf("/relay/worlds/%d/players/%d", s.world, s.rider), nil)
@@ -261,55 +322,13 @@ func (s *session) poll(ctx context.Context) (Reading, error) {
 		return empty, err
 	}
 	if len(b) == 0 {
-		s.stale, s.world = s.world, 0
+		s.world = 0
 		return empty, nil
 	}
-	return player(b, s.rider)
-}
-func zwift(ctx context.Context, c *Config, onlyUDP bool, tx chan<- Reading) error {
-	user, password := os.Getenv("ZWIFT_USERNAME"), os.Getenv("ZWIFT_PASSWORD")
-	if user == "" {
-		user = c.API.Username
+	r, e := s.decode(b, s.rider)
+	if e != nil {
+		s.world = 0
+		return empty, nil
 	}
-	if password == "" {
-		password = c.API.Password
-	}
-	if !onlyUDP && password == "" && user != "" {
-		password = credential(user)
-	}
-	if onlyUDP || user == "" || password == "" {
-		return udp(ctx, c, tx)
-	}
-	log.Println("Zwift API • közvetlen kapcsolat")
-	s := session{user: user, password: password, client: &http.Client{Timeout: sec(10), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	interval := time.Duration(max(3., c.API.Interval) * float64(time.Second))
-	backoff := 3
-	for ctx.Err() == nil {
-		start := time.Now()
-		r, e := s.poll(ctx)
-		delay := interval - time.Since(start)
-		if e == nil {
-			backoff = 3
-			if r != empty {
-				select {
-				case tx <- c.filter(r):
-				case <-ctx.Done():
-					return nil
-				}
-			}
-		} else if errors.Is(e, denied) {
-			return e
-		} else {
-			delay = max(interval, sec(max(backoff, min(86400, s.retry))))
-			s.retry = 0
-			backoff = min(300, backoff*2)
-			log.Println("Zwift •", e, "várakozás", delay)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(delay):
-		}
-	}
-	return nil
+	return r, nil
 }

@@ -112,12 +112,15 @@ func connect(ctx context.Context, name string, svc, ch bt.UUID, scanSec, connect
 	success = true
 	return l, nil
 }
-func (l *link) write(s string) error {
+func (l *link) write(ctx context.Context, s string) error {
 	// Never race a still outstanding GATT write with a later command.
+	timer := time.After(l.limit)
 	if l.pending != nil {
 		select {
 		case <-l.pending:
-		case <-time.After(l.limit):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer:
 			return errors.New("az előző BLE írás még folyamatban van")
 		}
 	}
@@ -131,20 +134,23 @@ func (l *link) write(s string) error {
 		done <- err
 	}()
 	select {
+	case <-ctx.Done():
+		return ctx.Err()
 	case err := <-done:
 		l.pending = nil
 		return err
-	case <-time.After(l.limit):
+	case <-timer:
 		return errors.New("BLE írási időtúllépés")
 	}
 }
 func (l *link) off() error {
-	a := l.write("ROLLER:0")
-	b := l.write("LEVEL:0")
+	l.limit = min(l.limit, 1750*time.Millisecond)
+	a := l.write(context.Background(), "ROLLER:0")
+	b := l.write(context.Background(), "LEVEL:0")
 	if a != nil && b != nil {
 		return errors.New("mindkét leállítási parancs sikertelen")
 	}
-	timer := time.After(l.limit)
+	timer := time.After(500 * time.Millisecond)
 	for {
 		select {
 		case v := <-l.events:
@@ -159,6 +165,9 @@ func (l *link) off() error {
 }
 
 type fanState struct {
+	writes    atomic.Uint64
+	pinFailed atomic.Bool
+	attempts  int
 	want      atomic.Int32
 	connected atomic.Bool
 	changed   chan struct{}
@@ -179,7 +188,7 @@ func (f *fanState) operate(ctx context.Context, c *Config, l *link) (result erro
 	var err error
 	a := c.Fan
 	if a.Pin != nil && *a.Pin != "" {
-		if err = l.write("AUTH:" + string(*a.Pin)); err != nil {
+		if err = l.write(ctx, "AUTH:"+string(*a.Pin)); err != nil {
 			return err
 		}
 		select {
@@ -204,27 +213,32 @@ func (f *fanState) operate(ctx context.Context, c *Config, l *link) (result erro
 	}
 	defer func() {
 		f.connected.Store(false)
+		if ctx.Err() == nil {
+			return
+		}
 		if e := l.off(); e != nil {
 			log.Println(e)
-			if result == nil {
-				result = e
-			}
 		}
 	}()
-	if err = l.write("ROLLER:1"); err != nil {
+	if err = l.write(ctx, "ROLLER:1"); err != nil {
 		return err
 	}
-	last := int32(-1)
+	f.attempts = 0
+	f.connected.Store(true)
+	last := int32(missing)
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
 		n := f.want.Load()
-		if n != last {
-			if err = l.write(fmt.Sprintf("LEVEL:%d", n)); err != nil {
+		if n >= 0 && n != last {
+			if err = l.write(ctx, fmt.Sprintf("LEVEL:%d", n)); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				return err
 			}
-			f.connected.Store(true)
 			last = n
+			f.writes.Add(1)
 			log.Printf("BLE • LEVEL:%d elküldve", n)
 		}
 		select {
@@ -232,7 +246,7 @@ func (f *fanState) operate(ctx context.Context, c *Config, l *link) (result erro
 			return nil
 		case <-f.changed:
 		case v := <-l.events:
-			if string(v) == "AUTH_REQUIRED" || string(v) == "AUTH_FAIL" {
+			if string(v) == "AUTH_REQUIRED" || string(v) == "AUTH_FAIL" || string(v) == "AUTH_LOCKED" {
 				return rejected
 			}
 		case <-tick.C:
@@ -243,10 +257,39 @@ func (f *fanState) operate(ctx context.Context, c *Config, l *link) (result erro
 	}
 	return nil
 }
+
+// A missing Bluetooth adapter must not block other sources or the HUD.
+func (f *fanState) bluetooth(ctx context.Context, c *Config, dry bool, tx chan<- Reading) error {
+	for ctx.Err() == nil {
+		if e := bt.DefaultAdapter.Enable(); e != nil {
+			log.Println("Bluetooth •", e)
+			if !waitFor(ctx, sec(c.Fan.Retry)) {
+				return nil
+			}
+			continue
+		}
+		for i, s := range c.Sensors {
+			if s.Source == "ble" {
+				go bleSensor(ctx, s, i, tx)
+			}
+		}
+		if dry {
+			return nil
+		}
+		for _, uuid := range []string{c.Fan.Service, c.Fan.Characteristic} {
+			if _, ok := canonicalUUID(uuid); !ok {
+				return errors.New("hibás ventilátor UUID")
+			}
+		}
+		return f.run(ctx, c)
+	}
+	return nil
+}
 func (f *fanState) run(ctx context.Context, c *Config) error {
 	for ctx.Err() == nil {
 		err := f.drive(ctx, c)
 		if errors.Is(err, rejected) {
+			f.pinFailed.Store(true)
 			return err
 		}
 		if ctx.Err() != nil {
@@ -256,8 +299,13 @@ func (f *fanState) run(ctx context.Context, c *Config) error {
 			return err
 		}
 		delay := c.Fan.Retry
+		f.attempts++
+		if f.attempts > c.Fan.Retries {
+			delay += 30
+			f.attempts = 1
+		}
 		if errors.Is(err, locked) {
-			delay = 60
+			delay = max(60, delay)
 		}
 		log.Println("Ventilátor •", err)
 		select {
@@ -285,12 +333,20 @@ func measurement(i int, b []byte) float64 {
 }
 func bleSensor(ctx context.Context, s Sensor, i int, tx chan<- Reading) {
 	svc := bt.New16BitUUID([]uint16{0x1818, 0x180d}[i])
+	failures := 0
 	ch := bt.New16BitUUID([]uint16{0x2a63, 0x2a37}[i])
 	for ctx.Err() == nil {
+		delay := s.Retry
 		l, err := connect(ctx, s.Name, svc, ch, s.Scan, 15, 3)
 		if err != nil {
+			failures++
+			if failures >= s.Retries {
+				failures = 0
+				delay = 30
+			}
 			log.Println("BLE szenzor •", err)
 		} else {
+			failures = 0
 		loop:
 			for {
 				select {
@@ -313,7 +369,7 @@ func bleSensor(ctx context.Context, s Sensor, i int, tx chan<- Reading) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(sec(s.Retry)):
+		case <-time.After(sec(delay)):
 		}
 	}
 }
