@@ -129,7 +129,7 @@ func TestANTCoasting(t *testing.T) {
 	}
 }
 func TestInvalidConfig(t *testing.T) {
-	for _, b := range []string{"null", `{"power_zones":{"ftp":0}}`, `{"datasource":{"power_source":"bad"}}`, `{"ble_fan":{"command_timeout":0}}`} {
+	for _, b := range []string{"null", `{"power_zones":{"ftp":-1}}`, `{"datasource":{"power_source":"bad"}}`, `{"ble_fan":{"command_timeout":0}}`} {
 		if _, e := parseSettings([]byte(b)); e == nil {
 			t.Fatal(b)
 		}

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,14 +11,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
-	bt "tinygo.org/x/bluetooth"
 )
 
 type options struct {
+	worker                          bool
 	file                            string
 	demo, dry, headless, udp, check bool
 }
@@ -55,6 +56,8 @@ func status(d Display, dry bool) (string, string) {
 	}
 	if dry {
 		ble = "TESZT"
+	} else if d.PinFailed {
+		ble = "PIN FAIL"
 	} else if d.Connected {
 		ble = "BLE OK"
 	}
@@ -73,6 +76,12 @@ func main() {
 	log.SetOutput(os.Stdout)
 	if err := run(); err != nil {
 		fmt.Println("Hiba •", err)
+		if errors.Is(err, transient) {
+			os.Exit(75)
+		}
+		if errors.Is(err, context.Canceled) {
+			os.Exit(130)
+		}
 		os.Exit(1)
 	}
 }
@@ -84,29 +93,26 @@ func run() error {
 	flag.BoolVar(&o.headless, "headless", false, "HUD nélkül")
 	flag.BoolVar(&o.udp, "udp-only", false, "Zwift API helyett UDP")
 	flag.BoolVar(&o.check, "check", false, "beállítások ellenőrzése")
+	flag.BoolVar(&o.worker, "zwift-helper", false, "Zwift segédprogram")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return fmt.Errorf("ismeretlen paraméter")
 	}
 	if o.file == "" {
-		o.file = "settings.json"
-		if _, e := os.Stat(o.file); os.IsNotExist(e) {
-			if path, e := os.Executable(); e == nil {
-				o.file = filepath.Join(filepath.Dir(path), o.file)
-			}
-		}
-	}
-	raw := defaults
-	if !o.demo {
-		var err error
-		raw, err = os.ReadFile(o.file)
+		path, err := os.Executable()
 		if err != nil {
-			return fmt.Errorf("másold a settings.example.json fájlt settings.json néven: %w", err)
+			return err
 		}
-	} else {
-		o.dry = true
+		o.file = filepath.Join(filepath.Dir(path), "settings.json")
 	}
-	c, err := parseSettings(raw)
+	var c Config
+	var err error
+	if o.demo {
+		o.dry = true
+		c, err = parseSettings(defaults)
+	} else {
+		c, err = loadSettings(o.file, o.check)
+	}
 	if err != nil {
 		return err
 	}
@@ -117,16 +123,23 @@ func run() error {
 	if o.demo {
 		c.Global.Cooldown = 4
 	}
+	if o.worker && c.API.Separate {
+		workerConsole()
+	}
 	if c.Global.Logging && !o.demo {
 		dir := c.Global.Directory
 		if dir == "" {
-			dir = "logs"
+			dir = "."
 		}
 		if !filepath.IsAbs(dir) {
 			dir = filepath.Join(filepath.Dir(o.file), dir)
 		}
 		os.MkdirAll(dir, 0700)
-		file, e := os.OpenFile(filepath.Join(dir, "smart-fan-go.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		name := "smart_fan_controller.log"
+		if o.worker {
+			name = "zwift_api_polling.log"
+		}
+		file, e := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if e == nil {
 			defer file.Close()
 			log.SetOutput(io.MultiWriter(os.Stdout, file))
@@ -135,42 +148,35 @@ func run() error {
 			log.Println("Naplófájl nem nyitható meg")
 		}
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if o.worker {
+		return helper(ctx, &c, o.file)
+	}
+	defer consoleClose(cancel)()
 	commands := make(chan int, 32)
-	data := make(chan Reading, 64)
+	data := make(chan Reading, 100)
 	view := make(chan Display, 1)
 	sources := make(chan error, 1)
 	if !o.demo {
-		if runtime.GOOS != "windows" && c.uses("antplus") {
-			return fmt.Errorf("a Go ANT+ USB illesztő Windowsra készült")
-		}
-		if !o.dry || c.uses("ble") {
-			if err := bt.DefaultAdapter.Enable(); err != nil {
-				return err
-			}
-		}
 		if c.uses("zwiftudp") {
-			go func() { sources <- zwift(ctx, &c, o.udp, data) }()
+			go func() { sources <- udp(ctx, &c, o, data) }()
 		}
 		if c.uses("antplus") {
 			go ant(ctx, &c, data)
 		}
-		for i, s := range c.Sensors {
-			if s.Source == "ble" {
-				go bleSensor(ctx, s, i, data)
-			}
-		}
 	}
-	desktop(ctx, &c, o, view, commands)
+	hudDone := desktop(ctx, &c, o, view, commands)
 	go console(commands)
 	f := fanState{changed: make(chan struct{}, 1)}
+	f.want.Store(missing)
 	var done chan error
 	if o.dry {
 		log.Println("SZIMULÁCIÓ • A ventilátor nem kap parancsot.")
-	} else {
+	}
+	if !o.dry || !o.demo && c.uses("ble") {
 		done = make(chan error, 1)
-		go func() { done <- f.run(ctx, &c) }()
+		go func() { done <- f.bluetooth(ctx, &c, o.dry, data) }()
 	}
 	ctrl := controller{cfg: &c}
 	tick := time.NewTicker(200 * time.Millisecond)
@@ -185,10 +191,15 @@ loop:
 		select {
 		case <-ctx.Done():
 			break loop
-		case err = <-sources:
-			break loop
+		case e := <-sources:
+			if e != nil {
+				log.Println("Adatforrás •", e)
+			}
 		case e := <-done:
-			return e
+			done = nil
+			if e != nil {
+				log.Println("BLE ventilátor •", e)
+			}
 		case cmd := <-commands:
 			if cmd == quit {
 				break loop
@@ -204,8 +215,10 @@ loop:
 		}
 		d := ctrl.step(time.Since(start).Seconds(), r)
 		d.Connected = f.connected.Load()
+		d.Writes = f.writes.Load()
+		d.PinFailed = f.pinFailed.Load()
 		if d != prev {
-			if d.Level != prev.Level {
+			if d.Decided && (!prev.Decided || d.Level != prev.Level) {
 				f.want.Store(int32(d.Level))
 				select {
 				case f.changed <- struct{}{}:
@@ -228,9 +241,14 @@ loop:
 			if e != nil {
 				return e
 			}
-		case <-time.After(sec(6*c.Fan.Command + 5)):
+		case <-time.After(sec(5)):
 			return fmt.Errorf("BLE leállítási időtúllépés. Ellenőrizd a ventilátort")
 		}
+	}
+	select {
+	case <-hudDone:
+	case <-time.After(sec(1)):
+		log.Println("HUD leállítási időtúllépés")
 	}
 	return err
 }

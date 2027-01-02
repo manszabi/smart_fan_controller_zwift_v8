@@ -2,6 +2,8 @@ mod ant;
 mod ble;
 mod config;
 mod control;
+mod helper;
+mod settings;
 #[cfg(windows)]
 mod windows;
 mod zwift;
@@ -42,6 +44,7 @@ struct Options {
     headless: bool,
     udp: bool,
     check: bool,
+    helper: bool,
 }
 fn options() -> Result<Options> {
     let mut opt = Options::default();
@@ -56,6 +59,7 @@ fn options() -> Result<Options> {
             Some("--dry-run") => opt.dry = true,
             Some("--headless") => opt.headless = true,
             Some("--udp-only") => opt.udp = true,
+            Some("--zwift-helper") => opt.helper = true,
             Some("--check") => opt.check = true,
             Some("--help" | "-h") => {
                 println!(
@@ -101,24 +105,15 @@ fn demo(t: u64) -> Reading {
 }
 async fn run() -> Result<()> {
     let opt = options()?;
-    let file = opt.file.unwrap_or_else(|| {
-        let here = PathBuf::from("settings.json");
-        if here.exists() {
-            return here;
-        }
-        std::env::current_exe()
-            .unwrap_or_default()
-            .with_file_name("settings.json")
-    });
+    let file = match &opt.file {
+        Some(path) => std::path::absolute(path)?,
+        None => std::env::current_exe()?.with_file_name("settings.json"),
+    };
     let mut settings = if opt.demo {
         Settings::parse(config::DEFAULT)?
     } else {
-        Settings::parse(&fs::read_to_string(&file).with_context(|| {
-            format!(
-                "{} nem olvasható. Másold a settings.example.json fájlt settings.json néven.",
-                file.display()
-            )
-        })?)?
+        settings::load(&file, opt.check)
+            .with_context(|| format!("Beállítások: {}", file.display()))?
     };
     if opt.check {
         log("A beállítások érvényesek.");
@@ -127,49 +122,48 @@ async fn run() -> Result<()> {
     if opt.demo {
         settings.global_settings.cooldown_seconds = 4;
     }
+    #[cfg(windows)]
+    let _console = if opt.helper && settings.zwift_api.separate_window {
+        windows::worker_console()
+    } else {
+        None
+    };
     let cfg = Arc::new(settings);
     let base = file.parent().unwrap_or(std::path::Path::new("."));
     if cfg.global_settings.logging && !opt.demo {
-        let dir = base.join(
-            cfg.global_settings
-                .log_directory
-                .as_deref()
-                .unwrap_or("logs"),
-        );
+        let dir = base.join(cfg.global_settings.log_directory.as_deref().unwrap_or(""));
         if let Ok(f) = fs::create_dir_all(&dir).and_then(|_| {
             OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("smart-fan-rust.log"))
+                .open(dir.join(if opt.helper {
+                    "zwift_api_polling.log"
+                } else {
+                    "smart_fan_controller.log"
+                }))
         }) {
             let _ = LOG.set(Mutex::new(f));
         } else {
             log("A naplófájl nem nyitható meg.")
         }
     }
+    if opt.helper {
+        return helper::run(cfg, &file).await;
+    }
     let mut ctrl = Controller::new(&cfg)?;
-    let (tx, mut data) = mpsc::channel(64);
+    let (tx, mut data) = mpsc::channel(100);
     let (commands, mut input) = mpsc::channel(32);
-    let (level, rx) = watch::channel(Some(0u8));
-    let (connected, status) = watch::channel(false);
-    let (display, _view) = watch::channel((control::Display::default(), false));
+    let (level, rx) = watch::channel(ble::Target::Waiting);
+    let (connected, status) = watch::channel(ble::FanStatus::default());
+    let (display, _view) = watch::channel((control::Display::default(), ble::FanStatus::default()));
     let mut sources = tokio::task::JoinSet::<Result<()>>::new();
     let ds = &cfg.datasource;
     if !opt.demo {
         if ds.uses(Source::Zwiftudp) {
-            if let Some(auth) = zwift::credentials(&cfg).filter(|_| !opt.udp) {
-                log("Zwift API • közvetlen kapcsolat");
-                sources.spawn(zwift::api(cfg.clone(), tx.clone(), auth));
-            } else {
-                let socket =
-                    tokio::net::UdpSocket::bind((ds.zwift_udp_host.as_str(), ds.zwift_udp_port))
-                        .await?;
-                log(&format!(
-                    "Zwift UDP • {} • power / heartrate",
-                    socket.local_addr()?
-                ));
-                sources.spawn(zwift::receive(cfg.clone(), socket, tx.clone()));
-            }
+            let udp_cfg = cfg.clone();
+            let sender = tx.clone();
+            let helper_path = (!opt.udp).then(|| file.clone());
+            sources.spawn(zwift::receive(udp_cfg, helper_path, sender));
         }
         if ds.uses(Source::Antplus) {
             tokio::spawn(ant::run(cfg.clone(), tx.clone()));
@@ -180,21 +174,23 @@ async fn run() -> Result<()> {
             }
         }
     }
+    #[cfg(windows)]
+    let _guard = windows::console_close(commands.clone());
     console(commands.clone());
     #[cfg(windows)]
-    {
-        if !opt.headless {
-            windows::hud(
-                cfg.hud.clone(),
-                _view,
-                commands.clone(),
-                opt.dry,
-                base.join("hud-state.json"),
-            );
-        }
-        if !opt.dry && ds.uses(Source::Zwiftudp) {
-            windows::watch_zwift(cfg.clone(), commands.clone());
-        }
+    let hud_done = (!opt.headless).then(|| {
+        windows::hud(
+            cfg.hud.clone(),
+            [ds.power_source, ds.hr_source],
+            _view,
+            commands.clone(),
+            opt.dry,
+            file.clone(),
+        )
+    });
+    #[cfg(windows)]
+    if !opt.dry {
+        windows::watch_zwift(cfg.clone(), commands.clone(), !opt.headless);
     }
     if opt.dry {
         log("SZIMULÁCIÓ • A ventilátor nem kap parancsot.")
@@ -209,7 +205,7 @@ async fn run() -> Result<()> {
     let start = Instant::now();
     let mut next_demo = 0;
     let mut prev = None;
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let result = loop {
         let mut r = Reading::default();
@@ -217,9 +213,9 @@ async fn run() -> Result<()> {
             _=&mut shutdown=>break Ok(()),
             Some(cmd)=input.recv()=>match cmd{Command::Quit=>break Ok(()),_=>ctrl.command(cmd)},
             Some(reading)=data.recv()=>r=reading,
-            Some(res)=sources.join_next()=>break res.unwrap_or_else(|e|Err(e.into())),
+            Some(res)=sources.join_next()=>if let Err(e)=res.context("Adatforrás").and_then(|v|v){log(&format!("Adatforrás • {e}"))},
             _=tick.tick()=>{
-                if fan.as_ref().is_some_and(|t|t.is_finished()){break Ok(())}
+                if fan.as_ref().is_some_and(|t|t.is_finished()) && let Some(task)=fan.take() && let Err(e)=task.await.context("BLE feladat").and_then(|v|v){log(&format!("BLE hiba • {e}"));}
                 let t=start.elapsed().as_secs();
                 if opt.demo && t>=next_demo{r=demo(t);next_demo=t+1;}
             }
@@ -227,8 +223,8 @@ async fn run() -> Result<()> {
         let d = ctrl.step(start.elapsed().as_secs_f64(), r);
         let state = (d, *status.borrow());
         if prev != Some(state) {
-            if prev.is_none_or(|(old, _)| old.level != d.level) {
-                level.send_replace(Some(d.level));
+            if d.decided && prev.is_none_or(|(old, _)| !old.decided || old.level != d.level) {
+                level.send_replace(ble::Target::Level(d.level));
             }
             display.send_replace(state);
             let value = |v: Option<u16>| v.map_or("--".into(), |x| x.to_string());
@@ -246,7 +242,9 @@ async fn run() -> Result<()> {
                 },
                 if opt.dry {
                     "TESZT"
-                } else if state.1 {
+                } else if state.1.pin_failed {
+                    "PIN FAIL"
+                } else if state.1.online {
                     "BLE OK"
                 } else {
                     "BLE ..."
@@ -256,13 +254,20 @@ async fn run() -> Result<()> {
             prev = Some(state);
         }
     };
-    level.send_replace(None);
+    level.send_replace(ble::Target::Stop);
     sources.abort_all();
+    drop(display);
     if let Some(mut task) = fan.take() {
-        let budget = Duration::from_secs(cfg.ble_fan.command_timeout * 6 + 5);
+        let budget = Duration::from_secs(5);
         timeout(budget, &mut task)
             .await
             .context("A BLE leállítás időtúllépése. Ellenőrizd a ventilátort!")???;
+    }
+    #[cfg(windows)]
+    if let Some(done) = hud_done
+        && timeout(Duration::from_secs(1), done).await.is_err()
+    {
+        log("HUD leállítási időtúllépés");
     }
     result
 }
@@ -275,4 +280,14 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

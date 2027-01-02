@@ -92,7 +92,7 @@ type usbStick interface {
 	close()
 }
 
-func antSession(ctx context.Context, c *Config, tx chan<- Reading) error {
+func antSession(ctx context.Context, c *Config, tx chan<- Reading, received *bool) error {
 	dev, err := openStick()
 	if err != nil {
 		return err
@@ -150,6 +150,7 @@ func antSession(ctx context.Context, c *Config, tx chan<- Reading) error {
 			if len(b) < 10 || (b[0] != 0x4e && b[0] != 0x4f) || i > 1 || c.Sensors[i].Source != "antplus" {
 				continue
 			}
+			*received = true
 			deadline = time.Now().Add(sec(30))
 			if !seen[i] {
 				seen[i] = true
@@ -172,21 +173,32 @@ func antSession(ctx context.Context, c *Config, tx chan<- Reading) error {
 	}
 	return nil
 }
+func (c *Config) antRetry() (int, int) {
+	maximum := func(k string) int { return int(max(c.Data["ant_power_"+k].(float64), c.Data["ant_hr_"+k].(float64))) }
+	return maximum("reconnect_interval"), maximum("max_retries")
+}
 func ant(ctx context.Context, c *Config, tx chan<- Reading) {
-	delay := 3600
-	for _, s := range c.Sensors {
-		if s.Source == "antplus" {
-			delay = min(delay, s.Retry)
-		}
-	}
+	delay, limit := c.antRetry()
+	wait := 500 * time.Millisecond
+	failures := 0
 	for ctx.Err() == nil {
-		if err := antSession(ctx, c, tx); err != nil {
-			log.Println("ANT+ •", err)
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(sec(delay)):
+		case <-time.After(wait):
+		}
+		received := false
+		if err := antSession(ctx, c, tx, &received); err != nil {
+			log.Println("ANT+ •", err)
+		}
+		wait = sec(delay)
+		failures++
+		if received {
+			failures = 0
+		}
+		if failures >= limit {
+			failures = 0
+			wait += sec(30)
 		}
 	}
 }

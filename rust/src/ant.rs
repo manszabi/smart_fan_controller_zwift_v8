@@ -106,7 +106,7 @@ impl Stick {
         Ok(())
     }
 }
-async fn session(cfg: &Settings, tx: &mpsc::Sender<Reading>) -> Result<()> {
+async fn session(cfg: &Settings, tx: &mpsc::Sender<Reading>, received: &mut bool) -> Result<()> {
     let stick = tokio::task::spawn_blocking(Stick::connect).await??;
     stick.send(0x4a, &[0]).await?;
     sleep(Duration::from_millis(650)).await;
@@ -168,6 +168,7 @@ async fn session(cfg: &Settings, tx: &mpsc::Sender<Reading>) -> Result<()> {
                     if cfg.datasource.source(role) != Some(Source::Antplus) {
                         continue;
                     }
+                    *received = true;
                     deadline = Instant::now() + Duration::from_secs(30);
                     if !seen[index] {
                         seen[index] = true;
@@ -187,16 +188,18 @@ async fn session(cfg: &Settings, tx: &mpsc::Sender<Reading>) -> Result<()> {
     }
 }
 pub async fn run(cfg: Arc<Settings>, tx: mpsc::Sender<Reading>) {
-    let delay = ROLES
-        .into_iter()
-        .filter(|&r| cfg.datasource.source(r) == Some(Source::Antplus))
-        .filter_map(|r| cfg.datasource.sensor(r).ok())
-        .map(|s| s.reconnect)
-        .min()
-        .unwrap_or(Duration::from_secs(5));
+    let (delay, limit) = cfg.datasource.ant_retry();
+    let mut failures = 0;
+    sleep(Duration::from_millis(500)).await;
     while !tx.is_closed() {
-        if let Err(e) = session(&cfg, &tx).await {
+        let mut received = false;
+        if let Err(e) = session(&cfg, &tx, &mut received).await {
             log(&format!("ANT+ • {e}"))
+        }
+        failures = if received { 0 } else { failures + 1 };
+        if failures >= limit {
+            failures = 0;
+            sleep(Duration::from_secs(30)).await;
         }
         sleep(delay).await;
     }

@@ -19,6 +19,20 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Waiting,
+    Level(u8),
+    Stop,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct FanStatus {
+    pub online: bool,
+    pub pin_failed: bool,
+    pub writes: u64,
+}
+
 type Notifications = Pin<Box<dyn Stream<Item = ValueNotification> + Send>>;
 struct Link {
     device: Peripheral,
@@ -30,9 +44,7 @@ impl FanIo for Link {
     async fn connected(&mut self) -> Result<bool> {
         Ok(timeout(self.limit, self.device.is_connected()).await??)
     }
-    fn limit(&self) -> Duration {
-        self.limit
-    }
+
     async fn write(&mut self, data: &str) -> Result<()> {
         timeout(
             self.limit,
@@ -57,17 +69,17 @@ impl Link {
     }
 }
 trait FanIo {
-    fn limit(&self) -> Duration;
     async fn write(&mut self, data: &str) -> Result<()>;
     async fn reply(&mut self) -> Result<Vec<u8>>;
     async fn connected(&mut self) -> Result<bool>;
     async fn off(&mut self) -> Result<()> {
-        let roller = self.write("ROLLER:0").await;
-        let level = self.write("LEVEL:0").await;
-        if roller.is_err() && level.is_err() {
+        let budget = Duration::from_millis(1750);
+        let roller = timeout(budget, self.write("ROLLER:0")).await;
+        let level = timeout(budget, self.write("LEVEL:0")).await;
+        if !matches!(roller, Ok(Ok(()))) && !matches!(level, Ok(Ok(()))) {
             bail!("Mindkét leállítási parancs sikertelen")
         }
-        timeout(self.limit(), async {
+        timeout(Duration::from_millis(500), async {
             while self.reply().await? != b"ROLLER_OFF" {}
             Ok::<_, anyhow::Error>(())
         })
@@ -169,7 +181,9 @@ fn auth(reply: &[u8]) -> Auth {
 async fn authenticate(link: &mut impl FanIo, fan: &Fan) -> Result<Auth> {
     if let Some(pin) = fan.pin_code.as_deref().filter(|v| !v.is_empty()) {
         link.write(&format!("AUTH:{pin}")).await?;
-        return Ok(auth(&timeout(link.limit(), link.reply()).await??));
+        return Ok(auth(
+            &timeout(Duration::from_secs(fan.command_timeout), link.reply()).await??,
+        ));
     }
     Ok(Auth::Ok)
 }
@@ -184,22 +198,27 @@ impl std::error::Error for PinRejected {}
 
 async fn drive(
     link: &mut impl FanIo,
-    rx: &mut watch::Receiver<Option<u8>>,
-    connected: &watch::Sender<bool>,
+    rx: &mut watch::Receiver<Target>,
+    connected: &watch::Sender<FanStatus>,
 ) -> Result<()> {
-    if rx.borrow().is_none() {
+    if *rx.borrow() == Target::Stop {
         return Ok(());
     }
     link.write("ROLLER:1").await?;
+    connected.send_modify(|s| s.online = true);
     let mut last = None;
     loop {
-        let Some(n) = *rx.borrow_and_update() else {
+        let target = *rx.borrow_and_update();
+        if target == Target::Stop {
             return Ok(());
-        };
-        if last != Some(n) {
+        }
+        if let Target::Level(n) = target
+            && last != Some(n)
+        {
             link.write(&format!("LEVEL:{n}")).await?;
-            connected.send_replace(true);
+
             log(&format!("BLE • LEVEL:{n} elküldve"));
+            connected.send_modify(|s| s.writes += 1);
             last = Some(n);
         }
         tokio::select! {
@@ -212,43 +231,56 @@ async fn drive(
 
 pub async fn fan(
     cfg: Arc<crate::Settings>,
-    mut rx: watch::Receiver<Option<u8>>,
-    connected: watch::Sender<bool>,
+    mut rx: watch::Receiver<Target>,
+    connected: watch::Sender<FanStatus>,
 ) -> Result<()> {
     let f = &cfg.ble_fan;
     let sec = Duration::from_secs;
     let mut attempts = 0u32;
-    while rx.borrow().is_some() {
+    while *rx.borrow() != Target::Stop {
         let mut wait = sec(f.reconnect_interval);
         let result = tokio::select! {
-            _=rx.wait_for(|n|n.is_none())=>break,
+            _=rx.wait_for(|n|*n==Target::Stop)=>break,
             link=open(f.device_name.as_deref(),f.service_uuid.parse()?,f.characteristic_uuid.parse()?,sec(f.scan_timeout),sec(f.connection_timeout),sec(f.command_timeout))=>link,
         };
         match result {
             Err(e) => log(&format!("Ventilátor • {e}")),
-            Ok(mut link) => match authenticate(&mut link, f).await {
+            Ok(mut link) => match tokio::select! {
+                _=async {let _=rx.wait_for(|n|*n==Target::Stop).await;}=>{link.close().await; return Ok(())},
+                result=authenticate(&mut link, f)=>result
+            } {
                 Ok(Auth::Ok) => {
-                    attempts = 0;
-                    let driven = drive(&mut link, &mut rx, &connected).await;
-                    connected.send_replace(false);
-                    let off = link.off().await;
-                    link.close().await;
-                    if driven.is_ok() || rx.borrow().is_none() {
-                        return off;
+                    let mut stop = rx.clone();
+                    let driven = tokio::select! {
+                        result=drive(&mut link, &mut rx, &connected)=>result,
+                        _=stop.wait_for(|v|*v==Target::Stop)=>Ok(()),
+                    };
+                    let online = connected.borrow().online;
+                    connected.send_modify(|s| s.online = false);
+                    if online {
+                        attempts = 0;
                     }
-                    if let Err(e) = driven {
-                        if e.is::<PinRejected>() {
-                            return Err(e);
+                    if driven.is_ok() || *rx.borrow() == Target::Stop {
+                        if let Err(e) = link.off().await {
+                            log(&format!("Ellenőrizd a ventilátort • {e}"))
                         }
-                        log(&format!("Ventilátor • {e}"));
+                        link.close().await;
+                        return Ok(());
                     }
-                    if off.is_err() {
-                        log("A leállítás nincs visszaigazolva, ellenőrizd a ventilátort.")
+                    link.close().await;
+                    if let Err(e) = driven {
+                        log(&format!("Ventilátor • {e}"));
+                        if e.is::<PinRejected>() {
+                            connected.send_modify(|s| s.pin_failed = true);
+                            return Ok(());
+                        }
                     }
                 }
                 Ok(Auth::Rejected) => {
+                    connected.send_modify(|s| s.pin_failed = true);
                     link.close().await;
-                    bail!("Hiányzó vagy hibás BLE PIN")
+                    log("Hiányzó vagy hibás BLE PIN. A szenzorok tovább működnek.");
+                    return Ok(());
                 }
                 Ok(Auth::Locked) => {
                     wait = sec(60);
@@ -262,10 +294,12 @@ pub async fn fan(
             },
         }
         attempts = attempts.saturating_add(1);
-        if attempts == f.max_retries {
-            log("A ventilátor még nem elérhető. Folytatom a keresést.")
+        if attempts > f.max_retries {
+            attempts = 1;
+            wait = wait.max(sec(f.reconnect_interval + 30));
+            log("BLE ventilátor • elérte a próbálkozási határt, szünet")
         }
-        tokio::select! {_=rx.wait_for(|n|n.is_none())=>break,_=sleep(wait)=>{}}
+        tokio::select! {_=rx.wait_for(|n|*n==Target::Stop)=>break,_=sleep(wait)=>{}}
     }
     log("Nincs aktív BLE kapcsolat. Ellenőrizd a ventilátor állapotát.");
     Ok(())
@@ -297,6 +331,7 @@ pub async fn sensor(role: Role, cfg: Sensor, tx: mpsc::Sender<Reading>) {
         .await
         {
             Ok(mut link) => {
+                attempts = 0;
                 let mut last = Instant::now();
                 while let Ok(Ok(data)) = timeout(
                     Duration::from_secs_f64(cfg.window.timeout.max(10.)),
@@ -316,16 +351,21 @@ pub async fn sensor(role: Role, cfg: Sensor, tx: mpsc::Sender<Reading>) {
                 }
                 link.close().await;
             }
-            Err(e) => log(&format!("BLE {role:?} • {e}")),
+            Err(e) => {
+                attempts += 1;
+                log(&format!("BLE {role:?} • {e}"))
+            }
         }
         if tx.is_closed() {
             break;
         }
-        attempts = attempts.saturating_add(1);
-        if attempts == cfg.retries {
+        if attempts >= cfg.retries {
+            attempts = 0;
+            sleep(Duration::from_secs(30)).await;
             log(&format!("BLE {role:?} • ismételt keresés"))
+        } else {
+            sleep(cfg.reconnect).await;
         }
-        sleep(cfg.reconnect).await;
     }
 }
 #[cfg(test)]
@@ -346,14 +386,11 @@ mod tests {
     }
 
     struct Fake {
-        tx: watch::Sender<Option<u8>>,
+        tx: watch::Sender<Target>,
         messages: Vec<String>,
         ack: Vec<u8>,
     }
     impl FanIo for Fake {
-        fn limit(&self) -> Duration {
-            Duration::from_secs(1)
-        }
         async fn connected(&mut self) -> Result<bool> {
             Ok(true)
         }
@@ -367,7 +404,7 @@ mod tests {
             self.messages.push(s.to_string());
             match s {
                 "LEVEL:2" => {
-                    self.tx.send_replace(None);
+                    self.tx.send_replace(Target::Stop);
                 }
                 "ROLLER:0" => self.ack = b"ROLLER_OFF".to_vec(),
                 _ => {}
@@ -378,8 +415,8 @@ mod tests {
     #[tokio::test]
     async fn protocol() {
         let cfg = crate::Settings::parse("{}").unwrap();
-        let (tx, mut rx) = watch::channel(Some(2));
-        let (status, _) = watch::channel(false);
+        let (tx, mut rx) = watch::channel(Target::Level(2));
+        let (status, _) = watch::channel(FanStatus::default());
         let mut device = Fake {
             tx,
             messages: vec![],
@@ -398,5 +435,28 @@ mod tests {
             device.messages,
             ["AUTH:123456", "ROLLER:1", "LEVEL:2", "ROLLER:0", "LEVEL:0"]
         );
+    }
+
+    #[tokio::test]
+    async fn waiting_fan() {
+        let (tx, mut rx) = watch::channel(Target::Waiting);
+        let (status, mut online) = watch::channel(FanStatus::default());
+        let mut device = Fake {
+            tx: tx.clone(),
+            messages: vec![],
+            ack: vec![],
+        };
+        let stop = async {
+            online.changed().await.unwrap();
+            tx.send_replace(Target::Stop);
+        };
+        timeout(Duration::from_secs(1), async {
+            let (r, ()) = tokio::join!(drive(&mut device, &mut rx, &status), stop);
+            r.unwrap();
+        })
+        .await
+        .unwrap();
+        device.off().await.unwrap();
+        assert_eq!(device.messages, ["ROLLER:1", "ROLLER:0", "LEVEL:0"]);
     }
 }

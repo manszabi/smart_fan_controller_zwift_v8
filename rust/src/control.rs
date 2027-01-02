@@ -105,9 +105,11 @@ impl Speed {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Display {
+    pub fresh: [bool; 2],
     pub power: Option<u16>,
     pub hr: Option<u16>,
     pub level: u8,
+    pub decided: bool,
     pub manual: bool,
     pub holding: bool,
     pub countdown: Option<u32>,
@@ -124,6 +126,8 @@ pub struct Controller<'a> {
     power: Average,
     hr: Average,
     speed: Speed,
+    decided: bool,
+    recalculate: bool,
     manual: bool,
 }
 fn zone(v: u16, start: u16, low: u16, high: u16) -> u8 {
@@ -148,6 +152,8 @@ impl<'a> Controller<'a> {
             power: window(Role::Power)?,
             hr: window(Role::Hr)?,
             speed: Speed::default(),
+            decided: false,
+            recalculate: false,
             manual: false,
         })
     }
@@ -155,9 +161,11 @@ impl<'a> Controller<'a> {
         match cmd {
             Command::Manual(n) if n <= 3 => {
                 self.manual = true;
+                self.decided = true;
                 self.speed.set(n);
             }
-            Command::Auto => {
+            Command::Auto if self.manual => {
+                self.recalculate = true;
                 self.manual = false;
                 self.speed.pending = None;
             }
@@ -167,16 +175,21 @@ impl<'a> Controller<'a> {
     pub fn step(&mut self, now: f64, r: Reading) -> Display {
         let p = &self.cfg.power_zones;
         let h = &self.cfg.heart_rate_zones;
-        let power = self.power.update(
-            now,
-            r.power
-                .filter(|&v| v == 0. || (p.min_watt as f64..=p.max_watt as f64).contains(&v)),
-        );
-        let hr = self.hr.update(
-            now,
-            r.hr.filter(|&v| (h.valid_min_hr as f64..=h.valid_max_hr as f64).contains(&v)),
-        );
-        let high = percent(p.ftp, p.z2_max_percent).clamp(2, p.max_watt);
+        let watts = r.power.filter(|&v| {
+            self.cfg.datasource.power_source.is_some()
+                && (v == 0. || (p.min_watt as f64..=p.max_watt as f64).contains(&v))
+        });
+        let bpm = r.hr.filter(|&v| {
+            self.cfg.datasource.hr_source.is_some()
+                && (h.valid_min_hr as f64..=h.valid_max_hr as f64).contains(&v)
+        });
+        let power = self.power.update(now, watts);
+        let hr = self.hr.update(now, bpm);
+        // Only a completed average (or leaving manual mode) wakes Python's zone controller.
+        let wake = std::mem::take(&mut self.recalculate)
+            || (watts.is_some() && power.is_some())
+            || (bpm.is_some() && hr.is_some());
+        let high = percent(p.ftp, p.z2_max_percent).min(p.max_watt).max(2);
         let low = percent(p.ftp, p.z1_max_percent).clamp(1, high - 1);
         let pz = power.map(|v| zone(v, 1, low, high));
         let hz = hr.map(|v| {
@@ -199,9 +212,13 @@ impl<'a> Controller<'a> {
                     .reduce(f64::max),
             ),
         };
+        let fresh = |a: &Average| a.last.is_some_and(|t| now - t < a.window.timeout);
+        let silent = !(h.zone_mode != Mode::HrOnly && fresh(&self.power)
+            || h.zone_mode != Mode::PowerOnly && fresh(&self.hr));
         let mut holding = false;
         if !self.manual {
-            if let Some(next) = target {
+            if let Some(next) = target.filter(|_| wake) {
+                self.decided = true;
                 let immediate =
                     (h.zone_mode != Mode::HrOnly && p.zero_power_immediate && pz == Some(0))
                         || (h.zone_mode != Mode::PowerOnly && h.zero_hr_immediate && hz == Some(0));
@@ -211,7 +228,7 @@ impl<'a> Controller<'a> {
                     self.cfg.global_settings.cooldown_seconds as f64,
                     immediate,
                 );
-            } else {
+            } else if silent {
                 self.speed.pending = None;
                 if last.is_none_or(|t| now - t >= HOLD_SECONDS) {
                     self.speed.set(0);
@@ -221,9 +238,11 @@ impl<'a> Controller<'a> {
             }
         }
         Display {
+            fresh: [fresh(&self.power), fresh(&self.hr)],
             power,
             hr,
             level: self.speed.level,
+            decided: self.decided,
             manual: self.manual,
             holding,
             countdown: self.speed.pending.map(|p| (p.deadline - now).ceil() as u32),
@@ -322,5 +341,40 @@ mod tests {
         assert_eq!(a.update(1., Some(101.)), Some(100));
         assert_eq!(a.update(6., Some(201.)), Some(151));
         assert_eq!(a.update(16., Some(300.)), None);
+    }
+
+    #[test]
+    fn decisions_need_new_data() {
+        let mut cfg = config("power_only");
+        cfg.global_settings.cooldown_seconds = 4;
+        let mut c = Controller::new(&cfg).unwrap();
+        let power = |w| Reading::single(Role::Power, w);
+        for r in [
+            Reading::default(),
+            both(3000, 70),
+            Reading::single(Role::Hr, 180.),
+        ] {
+            assert!(!c.step(0., r).decided);
+        }
+        let d = c.step(1., power(0.));
+        assert!(d.decided && d.level == 0);
+        c.step(2., power(300.));
+        assert_eq!(c.step(3., power(150.)).countdown, Some(4));
+        for r in [Reading::default(), power(3000.)] {
+            assert_eq!(c.step(7., r).level, 3);
+        }
+        assert_eq!(c.step(8., power(150.)).level, 2);
+    }
+    #[test]
+    fn partial_dropout() {
+        let cfg=Settings::parse(r#"{"global_settings":{"cooldown_seconds":0},"datasource":{"power_source":"ble","BLE_minimum_samples":1,"zwiftUDP_minimum_samples":1}}"#).unwrap();
+        let mut c = Controller::new(&cfg).unwrap();
+        c.step(0., both(300, 90));
+        let d = c.step(5., Reading::default());
+        assert_eq!(
+            (d.power, d.hr, d.level, d.holding),
+            (None, Some(90), 3, false)
+        );
+        assert_eq!(c.step(6., Reading::single(Role::Hr, 90.)).level, 1);
     }
 }

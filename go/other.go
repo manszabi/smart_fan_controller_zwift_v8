@@ -4,9 +4,19 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"os/exec"
 )
 
-func credential(string) string                                              { return "" }
-func openStick() (usbStick, error)                                          { return nil, fmt.Errorf("a Go USB illesztő Windowsra készült") }
-func desktop(context.Context, *Config, options, <-chan Display, chan<- int) {}
+func credential(string) string { return "" }
+func desktop(context.Context, *Config, options, <-chan Display, chan<- int) <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func configureChild(*exec.Cmd, bool)            {}
+func active() bool                              { return true }
+func saveLogin(string, *Config, string, string) {}
+func consoleClose(context.CancelFunc) func()    { return func() {} }
+
+func workerConsole() {}
